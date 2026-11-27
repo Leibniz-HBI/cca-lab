@@ -45,19 +45,35 @@ function compositeGoldEditor(datasetId=null,goldId=null,taskId=null){
  if(!composites.length||!ready.length){toast('Create a composite task and import a dataset first.');return;}
  const matching=composites.find(t=>t.id===taskId)||composites.find(t=>JSON.stringify(Object.keys(saved?.spec.members||{}).sort())===JSON.stringify(t.spec.composite.members.map(m=>m.key).sort()))||composites[0];
  openEditor(saved?'Edit composite gold dataset':'Register composite gold dataset',`${input('Name','name',saved?.spec.name||'Composite gold standard','text','required')}${select('Imported CSV','dataset_id',ready.map(d=>option(d.id,d.name,saved?.spec.dataset_id||datasetId)).join(''))}${select('Composite task for mapping','gold_composite',composites.map(t=>option(t.id,taskTitle(t.spec),matching.id)).join(''))}${select('Document ID','doc_id_column','')}<div id="composite-gold-mappings"></div><p class="small">Gold columns are never included in prompts. Reusing the same target column is allowed. For empty targets, blank gold means no labels and NA or N/A marks unavailable gold. For nonempty multi-label targets, blank gold means no labels only when explicitly enabled. The task controls empty-target handling. Used registrations are revised to preserve previous evaluations.</p>`,'composite-gold',goldId);
- edit.savedGold=saved?.spec;edit.goldTasks=composites;updateCompositeGoldColumns();
+ edit.savedGold=saved?.spec;edit.goldTasks=composites;edit.goldMappingDrafts={};updateCompositeGoldColumns();
 }
 function updateCompositeGoldColumns(){
  const d=state.datasets.find(d=>d.id===$('[name=dataset_id]').value),task=edit.goldTasks.find(t=>t.id===$('[name=gold_composite]').value);
- const saved=edit.savedGold;
- $('[name=doc_id_column]').innerHTML=d.columns.map(c=>option(c,c,saved?.doc_id_column||'doc_id')).join('');
+ if(edit.goldMappingDataset){
+  const previous=edit.goldMappingDrafts[edit.goldMappingDataset]||{},members={...previous.members};
+  document.querySelectorAll('#composite-gold-mappings [data-gold-member]').forEach(el=>{
+   const key=el.dataset.goldMember,value=name=>el.querySelector('[name='+name+'_'+key+']');
+   members[key]={...members[key],text_column:value('gold_text').value,gold_column:value('gold_labels').value,context_column:value('gold_context').value,
+    separator:value('gold_separator')?.value??members[key]?.separator??'|',allow_empty:value('gold_empty')?.checked??members[key]?.allow_empty??false};
+  });
+  edit.goldMappingDrafts[edit.goldMappingDataset]={doc_id_column:$('[name=doc_id_column]').value,members};
+ }
+ const saved=edit.goldMappingDrafts[d.id]||(edit.savedGold?.dataset_id===d.id?edit.savedGold:null);
+ const valid=(value,fallback='')=>d.columns.includes(value)?value:d.columns.includes(fallback)?fallback:'';
+ const docId=valid(saved?.doc_id_column??'doc_id');
+ $('[name=doc_id_column]').innerHTML=option('','Choose the document-ID column',docId)+d.columns.map(c=>option(c,c,docId)).join('');
+ $('[name=doc_id_column]').required=true;
  $('#composite-gold-mappings').innerHTML=task.spec.composite.members.map(m=>{
   const v=saved?.members?.[m.key]||{},multi=m.task.codebook.task.classification_mode==='multi_label';
-  return `<section class="cca-section" data-gold-member="${esc(m.key)}"><h3>${esc(m.key)} · ${esc(taskTitle(m.task))}</h3><div class="grid">${select('Target text','gold_text_'+m.key,d.columns.map(c=>option(c,c,v.text_column||m.key)).join(''))}${select('Gold labels','gold_labels_'+m.key,d.columns.map(c=>option(c,c,v.gold_column||m.key+'_gold')).join(''))}${select('Additional context (optional)','gold_context_'+m.key,option('','No additional context')+d.columns.map(c=>option(c,c,v.context_column)).join(''))}${multi?input('Gold separator','gold_separator_'+m.key,v.separator||'|','text','required maxlength=16')+`<label><input type="checkbox" name="gold_empty_${esc(m.key)}" ${v.allow_empty?'checked':''}>Empty gold cell = no labels</label>`:'<p>Single-label: exactly one category ID.</p>'}</div></section>`;
+  const text=valid(v.text_column??m.key),gold=valid(v.gold_column??m.key+'_gold');
+  return `<section class="cca-section" data-gold-member="${esc(m.key)}"><h3>${esc(m.key)} · ${esc(taskTitle(m.task))}</h3><div class="grid">${select('Target text','gold_text_'+m.key,option('','Choose target text',text)+d.columns.map(c=>option(c,c,text)).join(''))}${select('Gold labels','gold_labels_'+m.key,option('','Choose gold labels',gold)+d.columns.map(c=>option(c,c,gold)).join(''))}${select('Additional context (optional)','gold_context_'+m.key,option('','No additional context')+d.columns.map(c=>option(c,c,v.context_column)).join(''))}${multi?input('Gold separator','gold_separator_'+m.key,v.separator||'|','text','required maxlength=16')+`<label><input type="checkbox" name="gold_empty_${esc(m.key)}" ${v.allow_empty?'checked':''}>Empty gold cell = no labels</label>`:'<p>Single-label: exactly one category ID.</p>'}</div></section>`;
  }).join('');
+ $('#composite-gold-mappings').querySelectorAll('select[name^=gold_text_],select[name^=gold_labels_]').forEach(el=>el.required=true);
+ edit.goldMappingDataset=d.id;
 }
 async function submitCompositeGold(f){
  const task=edit.goldTasks.find(t=>t.id===f.get('gold_composite'));
+ for(const member of task.spec.composite.members)if(!f.get('gold_text_'+member.key)||!f.get('gold_labels_'+member.key))throw Error('Member “'+member.key+'”: choose its target-text and gold-label columns.');
  const members=Object.fromEntries(task.spec.composite.members.map(m=>[m.key,{text_column:f.get('gold_text_'+m.key),gold_column:f.get('gold_labels_'+m.key),context_column:f.get('gold_context_'+m.key)||null,mode:m.task.codebook.task.classification_mode==='single_label'?'single':'multi',separator:f.get('gold_separator_'+m.key)||'|',allow_empty:f.has('gold_empty_'+m.key)}]));
  await api('/gold-sets'+(edit.id?'/'+edit.id:''),{method:edit.id?'PUT':'POST',body:JSON.stringify({name:f.get('name'),dataset_id:f.get('dataset_id'),doc_id_column:f.get('doc_id_column'),members})});
 }

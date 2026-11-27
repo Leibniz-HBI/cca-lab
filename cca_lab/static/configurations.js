@@ -131,7 +131,7 @@ async function evaluationEditor(goldId,taskId){
  const hint=state.goldSets.find(g=>g.id===goldId);
  if(!taskId&&hint)taskId=state.tasks.find(t=>evaluationGoldProblems(t,hint.spec).length===0)?.id;
  openEditor('Configure evaluation',`${input('Evaluation name','name','Model comparison','text','required')}${select('Classification task','task_id',state.tasks.map(t=>option(t.id,taskTitle(t.spec),taskId)).join(''))}<section id="evaluation-gold-selection" class="cca-section"></section>${configurationBuilder()}`,'evaluation');
- edit.evaluationGoldCache={};edit.initialGoldId=goldId;renderEvaluationGold();
+ edit.evaluationGoldCache={};edit.initialGoldId=goldId;edit.goldCheck={valid:false};renderEvaluationGold();
  $('#editor-form button[type=submit]').textContent='Start evaluation';renderConfigurations();await configModels();
 }
 function evaluationGoldProblems(task,spec){
@@ -181,14 +181,40 @@ function renderEvaluationGold(){
   const chosen=saved.members?.[m.key]??'';
   return `<div class="cca-section"><strong>${esc(m.key)} · ${esc(taskTitle(m.task))}</strong><label>Gold registration for ${esc(m.key)}<select name="eval_gold_${esc(m.key)}" data-eval-gold-member="${esc(m.key)}" required>${option('','Choose a gold registration',chosen)+ordinary.map(g=>option(g.id,title(g),chosen)).join('')}</select></label><p class="small" data-eval-gold-description="${esc(m.key)}"></p></div>`;
  }).join(''):select(composite?'Composite gold dataset':'Gold dataset','gold_id',(compatible.length?'':option('','No compatible gold registration'))+compatible.map(g=>option(g.id,title(g),selected)).join('')))+
- '<p id="evaluation-gold-summary" class="small" aria-live="polite"></p>';
+ '<div id="evaluation-registered-gold-mappings"></div><p id="evaluation-gold-summary" class="small" aria-live="polite"></p><div id="evaluation-gold-check" aria-live="polite"></div>';
  edit.evaluationGoldTask=task.id;updateEvaluationGoldSummary();
 }
 function updateEvaluationGoldSummary(){
  const box=$('#evaluation-gold-selection');if(!box)return;
  for(const el of box.querySelectorAll('[data-eval-gold-member]')){const gold=state.goldSets.find(g=>g.id===el.value),description=box.querySelector(`[data-eval-gold-description="${el.dataset.evalGoldMember}"]`);description.textContent=gold?`ID: ${gold.spec.doc_id_column} · Text: ${gold.spec.text_column} · Gold: ${gold.spec.gold_column} · Context: ${gold.spec.context_column||'none'} · Mode: ${gold.spec.mode} · Separator: ${gold.spec.separator} · Empty gold: ${gold.spec.allow_empty?'no labels':'not allowed for a nonempty target'}`:'';}
- try{const gold=evaluationGoldSelection(),dataset=state.datasets.find(d=>d.id===gold.spec.dataset_id);$('#evaluation-gold-summary').textContent=`${dataset?.name||'CSV'} · ${gold.total} source rows · Document ID: ${gold.spec.doc_id_column}. One row is one item; all named targets stay aligned.`;}
+ const table=$('#evaluation-registered-gold-mappings');if(table)table.innerHTML='';
+ try{const gold=evaluationGoldSelection(),dataset=state.datasets.find(d=>d.id===gold.spec.dataset_id);$('#evaluation-gold-summary').textContent=`${dataset?.name||'CSV'} · ${gold.total} source rows · Document ID: ${gold.spec.doc_id_column}. One row is one item; all named targets stay aligned.`;
+  if(table&&!gold.member_gold_ids&&gold.spec.members)table.innerHTML='<ul>'+Object.entries(gold.spec.members).map(([key,m])=>`<li><strong>${esc(key)}</strong> · Target: ${esc(m.text_column)} · Gold: ${esc(m.gold_column)} · Context: ${esc(m.context_column||'none')} · Separator: ${esc(m.separator)}</li>`).join('')+'</ul>';
+ }
  catch(error){$('#evaluation-gold-summary').textContent=error.message;}
+ scheduleGoldCheck();
+}
+let goldCheckTimer=null,goldCheckVersion=0;
+function scheduleGoldCheck(force=false){
+ const box=$('#evaluation-gold-check');if(edit?.kind!=='evaluation'||!box||!$('#editor')?.open)return;
+ clearTimeout(goldCheckTimer);const version=++goldCheckVersion,session=edit;
+ let gold,task,payload,signature;
+ try{gold=evaluationGoldSelection();task=selectedExperimentTasks()[0];payload={task_id:task.id,...(gold.member_gold_ids?{member_gold_ids:gold.member_gold_ids}:{gold_id:gold.gold_id})};signature=JSON.stringify([payload,task.revision,gold.spec]);}
+ catch(error){edit.goldCheck={valid:false};box.textContent='';validateExperimentSelections();return;}
+ const display=check=>{
+  box.innerHTML=check.error?'<p class="error" role="alert">'+esc(check.error)+'</p><button type="button" data-action="gold-recheck">Check gold labels again</button>':'<p class="small">'+esc(check.message)+'</p>';
+ };
+ if(!force&&edit.goldCheck?.signature===signature&&!edit.goldCheck.pending){display(edit.goldCheck);validateExperimentSelections();return;}
+ edit.goldCheck={signature,pending:true,valid:false};box.textContent='Checking every registered gold row against the selected codebooks. No model calls are made…';validateExperimentSelections();
+ goldCheckTimer=setTimeout(async()=>{
+  const current=()=>edit===session&&version===goldCheckVersion&&$('#editor')?.open&&$('#evaluation-gold-check')===box;
+  try{
+   if(!current())return;
+   const result=await api('/evaluations/validate-gold',{method:'POST',body:JSON.stringify(payload)});if(!current())return;
+   edit.goldCheck={signature,valid:true,message:`Gold labels checked: ${result.checked_rows} rows · ${result.members} task members · ${result.not_applicable_decisions} N/A decisions excluded.`};
+  }catch(error){if(!current())return;edit.goldCheck={signature,valid:false,error:error.message};}
+  if(current()){display(edit.goldCheck);validateExperimentSelections();}
+ },250);
 }
 async function jobEditor(prediction=false,source=null){
  const ready=state.datasets.filter(d=>d.status==='ready'&&d.total);
@@ -267,6 +293,7 @@ document.addEventListener('click',async e=>{const el=e.target.closest('[data-act
  if(a==='config-duplicate'){if(experimentVariants.length>=50)throw Error('Maximum 50 configurations');experimentVariants.push(structuredClone(experimentVariants[i]));renderConfigurations();}
  if(a==='config-edit')editConfiguration(i);
  if(a==='config-preview')await previewConfiguration();
+ if(a==='gold-recheck')scheduleGoldCheck(true);
  }catch(error){$('#form-error').textContent=error.message;}});
 document.addEventListener('input',e=>{if(e.target.dataset.configName!==undefined)experimentVariants[Number(e.target.dataset.configName)].name=e.target.value;});
 document.addEventListener('change',async e=>{try{if(e.target.name==='config_profile'){$('[name=config_manual_models]').value='';await configModels();}if(edit?.kind==='evaluation'){if(['task_id','evaluation_gold_source'].includes(e.target.name))renderEvaluationGold();else if(e.target.name==='gold_id'||e.target.name?.startsWith('eval_gold_'))updateEvaluationGoldSummary();}if(['task_id','task_ids','gold_id','evaluation_gold_source'].includes(e.target.name)||e.target.name?.startsWith('eval_gold_')){updatePreviewTasks();queryEstimate();}if(e.target.name==='preview_task')updatePreviewCategories();}catch(error){$('#form-error').textContent=error.message;}});
@@ -306,7 +333,7 @@ function validateExperimentSelections(){
   });
  }catch(error){errors.push(error.message);}
  box.textContent=[...new Set(errors)].join(' ');
- $('#editor-form button[type=submit]').disabled=errors.length>0||!experimentVariants.length||promptCheckPending;
+ $('#editor-form button[type=submit]').disabled=errors.length>0||!experimentVariants.length||promptCheckPending||(edit.kind==='evaluation'&&$('#evaluation-gold-check')&&edit.goldCheck?.valid!==true);
 }
 document.addEventListener('change',e=>{
  if(['task_id','task_ids'].includes(e.target.name)){renderMemberMappings();queryEstimate();}

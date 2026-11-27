@@ -283,17 +283,24 @@ class Variant(RepeatedRuns):
     query: Query
 
 
-class NewEvaluation(RepeatedRuns):
-    name: str = Field(min_length=1, max_length=200)
+class EvaluationGoldSelection(StrictModel):
     gold_id: str | None = Field(default=None, min_length=1)
     member_gold_ids: dict[str, str] = Field(default_factory=dict, max_length=50)
     task_id: str
+
+    @model_validator(mode="after")
+    def gold_source(self):
+        if bool(self.gold_id) == bool(self.member_gold_ids):
+            raise ValueError('Choose one gold registration or map a gold registration to every composite member; do not supply both.')
+        return self
+
+
+class NewEvaluation(EvaluationGoldSelection, RepeatedRuns):
+    name: str = Field(min_length=1, max_length=200)
     variants: list[Variant] = Field(min_length=1, max_length=50)
 
     @model_validator(mode="after")
     def unique_names(self):
-        if bool(self.gold_id) == bool(self.member_gold_ids):
-            raise ValueError('Choose one gold registration or map a gold registration to every composite member; do not supply both.')
         if len({v.name for v in self.variants}) != len(self.variants):
             raise ValueError("Variant names must be unique")
         if sum(len(v.seeds or self.seeds or [v.query.seed]) for v in self.variants) > 500:

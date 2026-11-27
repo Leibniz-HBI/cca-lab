@@ -20,9 +20,13 @@ instructions, scoring, and the optional `member=KEY` report/chart parameter.
 
 Gold/task modes and label cardinalities are validated before any jobs are created. Single-label tasks require exactly one category ID. Multi-label tasks accept an empty set when no category applies; enable empty cells in the gold registration to use blank gold assignments. Gold labels are not added to prompts. Keep manually authored few-shot examples separate from evaluation examples to avoid leakage.
 
-A prompt preview checks how inputs and codebooks are compiled; it does not
-establish that gold annotations match the selected codebooks. A `Gold-Row` error
-is raised before model execution. The error identifies unknown versus duplicate
+A separate read-only check validates every registered gold row when the task or
+gold selection changes in Step 3. Start remains disabled while validation is
+pending or failed; a retry button is available if the check fails. This check
+makes no model calls and creates no registrations or jobs. Start repeats the
+checks transactionally. A prompt preview shows how inputs and codebooks compile;
+its existence alone does not establish that gold annotations are valid. A
+`Gold-Row` error is raised before model execution. The error identifies unknown versus duplicate
 IDs, the document ID, gold column, raw cell, separator, expected category IDs and
 pinned task revision. Use category IDs, not display names. For example, `R11|R21`
 requires separator `|`; the literal string `[]` is not a blank CSV cell and is not
@@ -33,6 +37,12 @@ For unavailable targets, set the ordinary task's empty-target policy to **Not
 applicable** to exclude them from scoring. In a composite, select **Use latest
 revision** for that member and save the composite after editing the ordinary
 task. Merely changing its library definition does not update a pinned member.
+When an invalid ID is present in another composite member's codebook, the error
+names that member as a mapping clue. For example, `reaction` reading `U15` from
+`User request: codes` means its registered gold column must be checked; changing
+the CSV or the reaction codebook to accept a request code is not an appropriate
+repair. Edit the selected composite gold registration, map the reaction target
+and gold columns, save, then select the saved registration in Step 3.
 For an empty target, blank gold records no labels, and `NA`/`N/A` records unavailable
 gold outside the category vocabulary. A local N/A task outcome skips category
 validation/scoring for that unavailable target. Independent execution previews

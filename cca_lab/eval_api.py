@@ -12,7 +12,7 @@ from pathlib import Path
 from .db import connect, dumps, uid
 from .evaluation import gold_labels, TERMINAL
 from .jobs import snapshot_for, enqueue
-from .models import GoldSet, NewEvaluation, Task, CompositeTask, load_task, validate_labels, label_summary
+from .models import GoldSet, NewEvaluation, EvaluationGoldSelection, Task, CompositeTask, load_task
 
 router = APIRouter(prefix='/api', tags=['Evaluation'])
 
@@ -106,6 +106,27 @@ def gold_preview(id: str):
              'gold_labels':json.loads(r['labels'])} for r in rows]
 
 
+@router.post('/evaluations/validate-gold')
+def validate_evaluation_gold(spec: EvaluationGoldSelection):
+    from .gold_validation import validate_gold_rows
+    with connect() as db:
+        db.execute('BEGIN')  # One consistent read snapshot; no registrations/jobs.
+        task_row=fetch(db,'tasks',spec.task_id);task=load_task(task_row['spec'])
+        try:
+            if spec.member_gold_ids:
+                from .gold_composition import resolve_gold_sources,aligned_gold_rows
+                mapping,_,registrations,dataset=resolve_gold_sources(db,task,spec.member_gold_ids,'Gold validation')
+                rows=aligned_gold_rows(db,list(mapping.members),registrations,dataset,include_data=True)
+                mapping=mapping.model_dump();expected=dataset['total']
+            else:
+                gold=fetch(db,'gold_sets',spec.gold_id);mapping=json.loads(gold['spec']);expected=gold['total']
+                rows=db.execute('SELECT g.row_no,g.doc_id,g.labels,r.data FROM gold_rows g JOIN records r ON r.dataset_id=? AND r.row_no=g.row_no WHERE g.gold_id=?',(gold['dataset_id'],gold['id']))
+            result=validate_gold_rows(task,task_row['revision'],mapping,rows)
+            if result['checked_rows']!=expected:raise ValueError('Gold registration has missing source rows. Save the registration again against the complete CSV.')
+        except ValueError as exc:raise HTTPException(422,str(exc)) from exc
+    return result
+
+
 @router.post('/evaluations',status_code=201)
 def create_evaluation(spec: NewEvaluation):
     with connect() as db:
@@ -120,45 +141,10 @@ def create_evaluation(spec: NewEvaluation):
         else:gold = fetch(db,'gold_sets',spec.gold_id)
         gold_id = gold['id']
         mapping = json.loads(gold['spec'])
-        composite=isinstance(task,CompositeTask)
-        if composite:
-            if set(mapping.get('members',{})) != {m.key for m in task.composite.members}:
-                raise HTTPException(422,'Select a composite gold registration with exactly the same member keys as the task')
-            for member in task.composite.members:
-                if mapping['members'][member.key]['mode'] != member.task.mode:
-                    raise HTTPException(422,f"Member '{member.key}': gold labels and codebook must use the same label mode")
-        elif mapping.get('members'):
-            raise HTTPException(422,'Composite gold registrations require a composite task; choose a matching task or ordinary gold registration')
-        elif mapping['mode'] != task.mode:
-            raise HTTPException(422,'Gold dataset and task must use the same label mode')
-        # Verify every gold assignment, including empty label sets, before enqueuing any request.
-        for row in db.execute('SELECT g.row_no,g.doc_id,g.labels,r.data FROM gold_rows g JOIN records r ON r.dataset_id=? AND r.row_no=g.row_no WHERE g.gold_id=?',(gold['dataset_id'],gold_id)):
-            try:
-                data=json.loads(row['data'])
-                def check(assigned,child,binding,revision):
-                    empty=not (data.get(binding['text_column']) or '').strip()
-                    if empty and child.empty_text.mode=='not_applicable':return
-                    try:
-                        if assigned is None:raise ValueError('N/A gold for an empty target requires the task’s Not applicable policy.')
-                        validate_labels(assigned,child,allow_empty=empty)
-                    except ValueError as exc:
-                        raw=data.get(binding['gold_column'],'')
-                        message=(str(exc)+f" Gold column {binding['gold_column']!r}, separator {binding.get('separator','|')!r}; "
-                            f"raw cell {str(raw)[:240]!r}. Expected category IDs: "+label_summary([c.id for c in child.categories])+'. '
-                            f"Task {child.name!r}, pinned revision {revision}.")
-                        if empty:
-                            message+=f" Target column {binding['text_column']!r} is empty; its task policy is {child.empty_text.mode!r}. "
-                            message+=('To exclude unavailable posts from scoring, select Not applicable in the ordinary task, then Use latest revision for this member and save the composite. '
-                                if composite else 'To exclude unavailable data from scoring, select Not applicable in the task. ')
-                        message+='Check the gold column, separator and exact category IDs. After changing a gold mapping or separator, save the gold registration again.'
-                        raise ValueError(message) from exc
-                if composite:
-                    for member in task.composite.members:
-                        try:check(json.loads(row['labels'])[member.key],member.task,mapping['members'][member.key],member.task_revision)
-                        except ValueError as exc:raise ValueError(f"Member '{member.key}': {exc}") from exc
-                else:check(json.loads(row['labels']),task,mapping,task_row['revision'])
-            except ValueError as exc:
-                raise HTTPException(422,f"Gold-Row {row['row_no']} does not match task: {exc} Document ID: {str(row['doc_id'])[:120]!r}.") from exc
+        from .gold_validation import validate_gold_rows
+        rows=db.execute('SELECT g.row_no,g.doc_id,g.labels,r.data FROM gold_rows g JOIN records r ON r.dataset_id=? AND r.row_no=g.row_no WHERE g.gold_id=?',(gold['dataset_id'],gold_id))
+        try:validate_gold_rows(task,task_row['revision'],mapping,rows)
+        except ValueError as exc:raise HTTPException(422,str(exc)) from exc
         dataset = fetch(db,'datasets',gold['dataset_id'])
         profiles = {v.profile_id:fetch(db,'profiles',v.profile_id) for v in spec.variants}
         id, now = uid(),time.time()

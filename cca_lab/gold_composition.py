@@ -7,8 +7,8 @@ from .db import dumps, uid
 from .models import CompositeTask, GoldSet
 
 
-def compose_gold(db, task, member_gold_ids, name):
-    """Called inside evaluation creation's transaction; errors leave no artifacts."""
+def resolve_gold_sources(db, task, member_gold_ids, name):
+    """Resolve mappings and source identities without writing a registration."""
     if not isinstance(task, CompositeTask):
         raise ValueError('Per-member gold registrations require a composite classification task.')
     keys = [m.key for m in task.composite.members]
@@ -43,22 +43,37 @@ def compose_gold(db, task, member_gold_ids, name):
         raise ValueError('The shared CSV must be fully imported and nonempty.')
     if any(r['total'] != dataset['total'] for r in registrations):
         raise ValueError('Member gold registrations do not cover the same source rows. Register them against the complete shared CSV.')
-    gold_id = uid()
-    db.execute('INSERT INTO gold_sets(id,dataset_id,spec,total,label_counts,created) VALUES(?,?,?,?,?,?)',
-               (gold_id, mapping.dataset_id, mapping.model_dump_json(), dataset['total'], '{}', time.time()))
+    return mapping, sources, registrations, dataset
+
+
+def aligned_gold_rows(db, keys, registrations, dataset, include_data=False):
     # At most 50 member joins (SQLite supports 64). Stream annotations without
     # loading all member/row label lists into memory. IDs and rows must both align.
     fields = ','.join(f'g{i}.labels AS labels_{i}' for i in range(len(keys)))
     joins = ' '.join(f'JOIN gold_rows g{i} ON g{i}.gold_id=? AND g{i}.row_no=g0.row_no AND g{i}.doc_id=g0.doc_id' for i in range(1,len(keys)))
-    rows = db.execute(f'SELECT g0.row_no,g0.doc_id,{fields} FROM gold_rows g0 {joins} WHERE g0.gold_id=? ORDER BY g0.row_no',
-                      (*[r['id'] for r in registrations[1:]], registrations[0]['id']))
-    counts, total = Counter(), 0
+    data_join=' JOIN records d ON d.row_no=g0.row_no AND d.dataset_id=?' if include_data else ''
+    rows = db.execute(f'SELECT g0.row_no,g0.doc_id,{fields}'+(',d.data' if include_data else '')+f' FROM gold_rows g0 {joins}{data_join} WHERE g0.gold_id=? ORDER BY g0.row_no',
+                      (*[r['id'] for r in registrations[1:]], *([dataset['id']] if include_data else []), registrations[0]['id']))
+    total=0
     for row in rows:
-        labels = {key: json.loads(row[f'labels_{i}']) for i,key in enumerate(keys)}
-        counts.update(key+'::'+label for key, values in labels.items() for label in (values or []))
-        db.execute('INSERT INTO gold_rows VALUES(?,?,?,?)', (gold_id,row['row_no'],row['doc_id'],dumps(labels)))
-        total += 1
+        result={'row_no':row['row_no'],'doc_id':row['doc_id'],'labels':{key:json.loads(row[f'labels_{i}']) for i,key in enumerate(keys)}}
+        if include_data:result['data']=json.loads(row['data'])
+        total+=1
+        yield result
     if total != dataset['total']:
         raise ValueError('Member gold registrations have missing or misaligned document IDs. Remap them against the same CSV and document-ID column.')
+
+
+def compose_gold(db, task, member_gold_ids, name):
+    """Called inside evaluation creation's transaction; errors leave no artifacts."""
+    mapping,sources,registrations,dataset=resolve_gold_sources(db,task,member_gold_ids,name)
+    gold_id = uid()
+    db.execute('INSERT INTO gold_sets(id,dataset_id,spec,total,label_counts,created) VALUES(?,?,?,?,?,?)',
+               (gold_id, mapping.dataset_id, mapping.model_dump_json(), dataset['total'], '{}', time.time()))
+    counts=Counter()
+    for row in aligned_gold_rows(db,list(mapping.members),registrations,dataset):
+        labels=row['labels']
+        counts.update(key+'::'+label for key,values in labels.items() for label in (values or []))
+        db.execute('INSERT INTO gold_rows VALUES(?,?,?,?)', (gold_id,row['row_no'],row['doc_id'],dumps(labels)))
     db.execute('UPDATE gold_sets SET label_counts=? WHERE id=?',(dumps(dict(counts)),gold_id))
     return dict(db.execute('SELECT * FROM gold_sets WHERE id=?',(gold_id,)).fetchone()), sources

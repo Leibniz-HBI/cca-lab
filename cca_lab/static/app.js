@@ -6,6 +6,7 @@ const taskTitle = spec => spec?.composite?.title || spec?.codebook?.title || 'Ta
 const statuses = {queued:'Queued',running:'Running',pausing:'Pausing',paused:'Paused',cancelling:'Cancelling',cancelled:'Cancelled',completed:'Completed',completed_with_errors:'Completed with errors',uploaded:'Waiting for import',importing:'Importing',ready:'Ready',failed:'Errors',evaluating:'Computing metrics',report_failed:'Report failed'};
 const badge = s => `<span class="badge ${esc(s)}">${esc(statuses[s] || s)}</span>`;
 let state = {tasks:[],datasets:[],profiles:[],jobs:[]}, page = '', edit = null, selectedJob = null, resultAfter = 0, loading = false;
+let refreshPromise=null;
 // A detail request may only update the dialog session that started it.
 let detailSession=0;
 function beginDetail(kind,id){
@@ -29,11 +30,13 @@ const input = (label,name,value='',type='text',extra='') => `<label>${label}<inp
 const area = (label,name,value='',hint='') => `<label>${label}<textarea name="${name}">${esc(value)}</textarea>${hint?`<small>${hint}</small>`:''}</label>`;
 const select = (label,name,options) => `<label>${label}<select name="${name}">${options}</select></label>`;
 const empty = (title,description,action,label) => `<div class="panel empty"><div class="glyph">▤</div><h2>${title}</h2><p>${description}</p><button class="primary" data-action="${action}">${label}</button></div>`;
-async function refresh() {
-  if(!window.accountState?.ready||!accountState.project)return;
-  if(loading) return; loading=true;
-  try {
+function refresh(force=false) {
+  if(!window.accountState?.ready||!accountState.project)return Promise.resolve();
+  if(refreshPromise)return force?refreshPromise.then(()=>refresh(true)):refreshPromise;
+  loading=true;const projectId=accountState.project.id;
+  refreshPromise=(async()=>{try {
     const [tasks,datasets,profiles,jobs,evaluations,goldSets,predictions,health] = await Promise.all(['/tasks','/datasets','/profiles','/jobs','/evaluations','/gold-sets','/predictions','/health'].map(p=>api(p)));
+    if(!accountState.ready||accountState.project?.id!==projectId)return;
     state={tasks,datasets,profiles,jobs,evaluations,goldSets,predictions};
     $('#app-version').textContent='CCA-Lab / '+health.version;
     $('#health').textContent=health.worker_online?'Worker connected':'Worker offline';
@@ -41,7 +44,8 @@ async function refresh() {
     if(typeof selectedPrediction!=='undefined' && selectedPrediction && $('#detail').open) await showPrediction(selectedPrediction,false);
     if(selectedJob && $('#detail').open) await showJob(selectedJob,false);
     if(typeof selectedEvaluation!=='undefined' && selectedEvaluation && $('#detail').open) await showEvaluation(selectedEvaluation,false);
-  } finally { loading=false; }
+  } finally { loading=false;refreshPromise=null; }})();
+  return refreshPromise;
 }
 function render() {
   page=location.hash.slice(1)||'tasks';if(page==='data')page='datasets';
@@ -84,19 +88,21 @@ function datasetEditor() {
  openEditor('Upload CSV',`<label class="file-input">Choose file<input name="file" type="file" accept=".csv,.tsv,text/csv" required></label><div class="grid">${select('Delimiter','delimiter',option(',','Comma',',')+option(';','Semicolon')+option('\t','Tab')+option('|','Pipe'))}${select('Encoding','encoding',['utf-8-sig','utf-8','cp1252','latin-1'].map(v=>option(v,v,'utf-8-sig')).join(''))}</div><p class="muted">A header with unique column names is required. Select the text column when creating a job.</p><div class="upload-progress" hidden><span id="upload-label"></span><progress id="upload-progress" max=100 value=0></progress></div>`,'dataset');
 }
 async function submit(event) {
- event.preventDefault();const button=$('#editor-form button[type=submit]');button.disabled=true;$('#form-error').textContent='';
+ event.preventDefault();const session=edit,kind=edit.kind,button=$('#editor-form button[type=submit]');button.disabled=true;$('#form-error').textContent='';
  try {
   const f=new FormData($('#editor-form'));
-  if(edit.kind==='gold')await submitGold(f);
-  if(edit.kind==='composite-gold')await submitCompositeGold(f);
-  if(edit.kind==='composite')await api('/tasks'+(edit.id?'/'+edit.id+'?revision='+edit.revision:''),{method:edit.id?'PUT':'POST',body:JSON.stringify(readComposite())});
-  if(edit.kind==='evaluation')await submitEvaluation(f);
-  if(edit.kind==='task') await api('/tasks'+(edit.id?'/'+edit.id+'?revision='+edit.revision:''),{method:edit.id?'PUT':'POST',body:JSON.stringify(readTask())});
-  if(edit.kind==='profile') await api('/profiles'+(edit.id?'/'+edit.id:''),{method:edit.id?'PUT':'POST',body:JSON.stringify({name:f.get('name'),provider:f.get('provider'),base_url:f.get('base_url'),api_key_env:f.get('api_key_env'),timeout:Number(f.get('timeout')),thinking_adapter:f.get('thinking_adapter')})});
-  if(edit.kind==='dataset') await uploadFile(f);
-  if(edit.kind==='job'||edit.kind==='prediction')await submitConfiguredJob(f);
-  $('#editor').close();toast(edit.kind==='dataset'?'Upload completed. The worker will import the file.':'Saved.');await refresh();
- }catch(e){$('#form-error').textContent=e.message;if(edit?.kind==='task')showCCAErrors(e);}finally{button.disabled=false;if(typeof validateExperimentSelections==='function')validateExperimentSelections();}
+  if(kind==='gold')await submitGold(f);
+  if(kind==='composite-gold')await submitCompositeGold(f);
+  if(kind==='composite')await api('/tasks'+(session.id?'/'+session.id+'?revision='+session.revision:''),{method:session.id?'PUT':'POST',body:JSON.stringify(readComposite())});
+  if(kind==='evaluation')await submitEvaluation(f);
+  if(kind==='task') await api('/tasks'+(session.id?'/'+session.id+'?revision='+session.revision:''),{method:session.id?'PUT':'POST',body:JSON.stringify(readTask())});
+  if(kind==='profile') await api('/profiles'+(session.id?'/'+session.id:''),{method:session.id?'PUT':'POST',body:JSON.stringify({name:f.get('name'),provider:f.get('provider'),base_url:f.get('base_url'),api_key_env:f.get('api_key_env'),timeout:Number(f.get('timeout')),thinking_adapter:f.get('thinking_adapter')})});
+  if(kind==='dataset') await uploadFile(f);
+  if(kind==='job'||kind==='prediction')await submitConfiguredJob(f);
+  let refreshError;try{await refresh(true);}catch(error){refreshError=error;}
+  if(edit!==session)return;
+  $('#editor').close();toast(refreshError?'Saved, but the workspace could not refresh. Reload before editing again. '+refreshError.message:kind==='dataset'?'Upload completed. The worker will import the file.':'Saved.');
+ }catch(e){if(edit===session){$('#form-error').textContent=e.message;if(kind==='task')showCCAErrors(e);}}finally{if(edit===session){button.disabled=false;if(typeof validateExperimentSelections==='function')validateExperimentSelections();}}
 }
 function uploadFile(f) {
  return new Promise((resolve,reject)=>{

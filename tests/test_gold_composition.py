@@ -23,6 +23,10 @@ def payload(composite, profile, sources):
 def test_map_three_registered_gold_sets_and_preserve_reuse(client):
     dataset,_,composite,profile,original,mappings=setup(client,count=3,multi=True)
     sources=registrations(client,dataset,mappings)
+    before=client.get('/api/gold-sets').json()
+    checked=client.post('/api/evaluations/validate-gold',json={'task_id':composite,'member_gold_ids':sources})
+    assert checked.status_code==200 and checked.json()['checked_rows']==3,checked.text
+    assert client.get('/api/gold-sets').json()==before and client.get('/api/jobs').json()==[]
     evaluation=post(client,'/evaluations',payload(composite,profile,sources))
     info=finish(client,'/evaluations/'+evaluation)
     assert len(info['runs'])==4 and info['failed']==0
@@ -88,6 +92,10 @@ def test_invalid_member_gold_mapping_is_atomic_and_actionable(client,problem,mes
     elif problem=='bad_variant':value['variants'][1]['query']['strategy']='binary'
     elif problem=='ordinary_task':value['task_id']=tasks[0]
     before=client.get('/api/gold-sets').json()
+    if problem!='bad_variant':
+        checked=client.post('/api/evaluations/validate-gold',json={'task_id':value['task_id'],'member_gold_ids':value['member_gold_ids']})
+        assert checked.status_code==422 and message in checked.text,checked.text
+        assert client.get('/api/gold-sets').json()==before
     result=client.post('/api/evaluations',json=value)
     assert result.status_code==422 and message in result.text,result.text
     assert client.get('/api/gold-sets').json()==before
@@ -103,6 +111,8 @@ def test_gold_selection_is_exclusive_and_fifty_members_can_reuse_a_registration(
     assert result.status_code==422 and 'do not supply both' in result.text
     result=client.post('/api/evaluations',json={**value,'member_gold_ids':{}})
     assert result.status_code==422 and 'Choose one gold registration' in result.text
+    checked=client.post('/api/evaluations/validate-gold',json={'task_id':composite,'member_gold_ids':value['member_gold_ids']})
+    assert checked.status_code==200 and checked.json()['members']==50,checked.text
     evaluation=post(client,'/evaluations',value)
     info=client.get('/api/evaluations/'+evaluation).json()
     merged=client.get('/api/gold-sets/'+info['gold_id']+'/preview').json()

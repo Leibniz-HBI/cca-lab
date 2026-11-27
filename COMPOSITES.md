@@ -25,7 +25,15 @@ CSV columns. Nested composites are not supported.
      and context columns. A combined gold registration is created atomically
      when the evaluation starts; the original registrations are preserved.
    - **Use a composite gold registration**: select an existing registration with
-     matching member keys and classification modes.
+     matching member keys and classification modes. Its target, gold and context
+     columns are displayed for every member before starting.
+
+The composite gold editor preserves unsaved mappings, separators and empty-gold
+choices per CSV while switching datasets or composite definitions. Matching
+member names keep their choices. When a target/gold column has no exact default
+match, explicitly select it; the editor never silently selects the first column.
+After saving, the editor waits for the saved workspace settings to load before
+closing, so immediately reopening a task or registration uses the saved revision.
 
 All member registrations must use the same imported CSV and document-ID column;
 different CSV files are not joined automatically. Incompatible selections display
@@ -36,6 +44,10 @@ columns cannot be used as any member's text or context. Source registration IDs
 and mappings are retained in evaluation and job snapshots; editing a used source
 creates a revised registration. Prediction needs member text/context mappings
 but no gold labels.
+Step 3 checks the entire registered gold selection without model calls as soon as
+it is selected. Errors identify the member, row, column, rejected IDs and pinned
+codebook revision. N/A decisions for unavailable targets are excluded according
+to each member's policy, so missing posts do not produce false label mismatches.
 
 Revisions embedded in a composite do not follow later library edits or deletions.
 Use **Use latest revision** to deliberately update a member before saving the
@@ -151,6 +163,9 @@ The server embeds the resolved codebooks and revisions. Gold registration adds
 `members: {key: {text_column, gold_column, mode, separator?, allow_empty?, context_column?}}`.
 Evaluation creation accepts either `gold_id` or
 `member_gold_ids: {key: "ORDINARY_GOLD_ID"}` for every composite member, never both.
+`POST /api/evaluations/validate-gold` accepts the same gold selection plus
+`task_id`, without names, models or variants. It checks all rows using a consistent
+read snapshot and returns checked-row/member/N/A counts, or an actionable 422.
 The latter snapshots aligned annotations into a composite registration in the
 same transaction as validation and job creation. Invalid selections leave no
 registration, evaluation or queued jobs behind. Named member keys are arbitrary;
