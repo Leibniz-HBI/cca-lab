@@ -7,7 +7,7 @@ with the category-ID uniqueness and example-reference checks required by the sta
 
 ## Authoritative representation
 
-Every task is stored, returned by the task API and embedded in immutable job
+Every ordinary task is stored, returned by the task API and embedded in immutable job
 snapshots in this shape:
 
 ```json
@@ -99,7 +99,10 @@ list. Examples are considered in codebook order. An example is included only whe
 all its IDs are below the cap; a multi-label example is emitted once and counts
 towards every assigned ID. Zero disables all few-shot examples.
 
-Job configurations control execution without modifying the codebook. New prompts use experiment-v3; see PROMPTS.md and EXPERIMENTS.md.
+Job configurations control execution without modifying the codebook. Ordinary
+prompts use experiment-v3. Composite instruments group pinned ordinary tasks in
+CCA-Lab metadata and use composite-v1; the CCA schema is unchanged. See PROMPTS.md,
+EXPERIMENTS.md and [COMPOSITES.md](COMPOSITES.md).
 
 ## Bundled examples
 

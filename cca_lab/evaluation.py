@@ -113,6 +113,9 @@ def build_report(evaluation_id):
         runs = [dict(r) for r in db.execute('SELECT j.*,r.name variant_name,r.ordinal FROM evaluation_runs r JOIN jobs j ON j.id=r.job_id WHERE r.evaluation_id=? ORDER BY r.ordinal',(evaluation_id,))]
     if not runs or any(r['status'] not in TERMINAL for r in runs):
         raise ValueError('Evaluation is not yet finished')
+    if 'composite' in json.loads(evaluation['task_snapshot'])['task']:
+        from .composite_reports import build
+        return build(evaluation,gold_set,gold,runs)
     eligible = [r for r in runs if r['status'] != 'cancelled']
     common = set(gold) if eligible else set()
     for run in eligible:

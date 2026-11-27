@@ -56,6 +56,7 @@ categoryHTML=function(c={}){
 };
 taskEditor=function(id,seedSpec=null){
  const existing=state.tasks.find(t=>t.id===id),t=existing?.spec||seedSpec;
+ if(t?.composite)return compositeEditor(id,seedSpec);
  const c=t?.codebook||{$schema:CCA_SCHEMA,id:newCodebookId(),version:'0.1.0',title:'',description:'',task:{instructions:'',unit_of_analysis:'document',classification_mode:'single_label',categories:[{id:'',label:'',definition:''}]}};
  const task=c.task;
  openEditor(existing?'Edit task':'Create task',

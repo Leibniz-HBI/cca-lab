@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
 from .db import connect, dumps, root, uid
-from .models import NewPrediction, Variant, Query
+from .models import NewPrediction, Variant, Query, CompositeTask, load_task
 from .jobs import enqueue, snapshot_for
 from .runtime import runtime_metrics
 from .evaluation import TERMINAL
@@ -30,11 +30,7 @@ def create_prediction(spec: NewPrediction):
         dataset=fetch(db,'datasets',spec.dataset_id)
         if dataset['status']!='ready' or not dataset['total']:
             raise HTTPException(409,'Dataset must be fully imported and nonempty')
-        if spec.text_column not in json.loads(dataset['columns_json']):
-            raise HTTPException(422,'Unknown text column')
-        from .jobs import validate_mapping
-        try:validate_mapping(dataset,spec.text_column,spec.context_column)
-        except ValueError as exc:raise HTTPException(422,str(exc)) from exc
+        from .jobs import validate_job_mapping
         source=None
         variants=spec.variants
         if spec.source_evaluation_job_id:
@@ -46,23 +42,31 @@ def create_prediction(spec: NewPrediction):
             tasks=[{'id':saved['task_id'],'revision':saved['task_revision'],'spec':dumps(saved['task'])}]
             variants=[Variant(name=saved.get('experiment_name','Evaluated configuration'),profile_id='snapshot',query=Query.model_validate(saved['query']))]
         else:tasks=[fetch(db,'tasks',tid) for tid in spec.task_ids]
+        instruments={row['id']:load_task(row['spec']) for row in tasks}
+        known_members={m.key for instrument in instruments.values() if isinstance(instrument,CompositeTask) for m in instrument.composite.members}
+        if set(spec.member_mappings)-known_members:
+            raise HTTPException(422,'Member mappings contain keys not present in the selected composite tasks')
         if len(tasks)*sum(len(v.seeds or spec.seeds or [v.query.seed]) for v in variants)>500:
             raise HTTPException(422,'Maximum 500 total prediction runs')
         id,now=uid(),time.time()
         db.execute('INSERT INTO predictions(id,name,dataset_id,created) VALUES(?,?,?,?)',(id,spec.name,spec.dataset_id,now))
         jobs=[];index=0
         for task in tasks:
+            instrument=instruments[task['id']]
+            bindings={m.key:spec.member_mappings[m.key] for m in instrument.composite.members if m.key in spec.member_mappings} if isinstance(instrument,CompositeTask) else {}
+            try:validate_job_mapping(dataset,instrument,spec.text_column,spec.context_column,bindings)
+            except ValueError as exc:raise HTTPException(422,str(exc)) from exc
             for variant in variants:
                 profile={'spec':dumps(saved['profile'])} if source else fetch(db,'profiles',variant.profile_id)
                 for seed in (variant.seeds or spec.seeds or [variant.query.seed]):
                     query=variant.query.model_copy(update={'seed':seed})
-                    try:snapshot=snapshot_for(task,profile,query,spec.text_column,spec.context_column)
+                    try:snapshot=snapshot_for(task,profile,query,spec.text_column,spec.context_column,bindings)
                     except ValueError as exc:raise HTTPException(422,str(exc)) from exc
                     snapshot['prediction_id']=id
                     if source:
                         snapshot['source_evaluation_job_id']=source['id']
                         snapshot['source_evaluation_id']=saved['evaluation_id']
-                    name=snapshot['task']['codebook']['title']
+                    name=instrument.name
                     snapshot['experiment_name']=name+' / '+variant.name
                     job=enqueue(db,f'{spec.name} / {name} / {variant.name} · seed={seed}',dataset,snapshot,now+index*.000001)
                     db.execute('INSERT INTO prediction_runs VALUES(?,?,?,?)',(id,job,name,index));jobs.append(job);index+=1
@@ -137,12 +141,23 @@ def prediction_rows(prediction):
             if not rows:break
             for row in rows:
                 out=dict(row);out['source']=json.loads(out.pop('data'))
+                if 'composite' in snapshot['task']:
+                    from .composite import task_results
+                    with connect() as db:members=task_results(db,run['id'],row['row_no'],snapshot)
+                    for member_key,value in members.items():
+                        yield {**out,**value,'source':out['source'],'row_no':row['row_no'],
+                            'composite_id':snapshot['task_id'],'composite_name':run['task_name'],'member_key':member_key,
+                            'seed':snapshot['query'].get('seed'),'job_id':run['id'],'configuration':snapshot['query'],
+                            'raw':None,'thinking':None,'attempt_outputs':[],'component_results':[],
+                            'seconds':None,'prompt_tokens':0,'completion_tokens':0}
+                    continue
                 out['labels']=json.loads(out['labels']) if out['status'] in ('ok','fallback') else None
                 out['candidate_interpretations']=json.loads(out['candidate_interpretations'] or '[]');out['alternative_interpretations']=json.loads(out['alternative_interpretations'] or '[]');out['evidence']=json.loads(out['evidence'] or '[]');out['attempt_outputs']=json.loads(out['attempt_outputs'] or '[]')
                 out.update(seed=snapshot['query'].get('seed'),fallback_used=out['status']=='fallback',status=out['status'] or 'not_processed',task_id=snapshot['task_id'],task_name=run['task_name'],job_id=run['id'])
                 from .executor import component_details
                 with connect() as db:out['component_results']=component_details(db,run['id'],row['row_no'])
                 out['configuration']=snapshot['query']
+                out.update(composite_id=None,composite_name=None,member_key=None,task_revision=snapshot['task_revision'],request_ids=[])
                 yield out
             after=rows[-1]['row_no']
 
@@ -160,9 +175,9 @@ def build_artifacts(prediction):
         dataset=fetch(db,'datasets',prediction['dataset_id'])
         manifest=info(db,prediction)
     columns=json.loads(dataset['columns_json'])
-    meta=['component_results','configuration','self_reported_confidence','alternative_interpretations','candidate_interpretations','seed','fallback_used','job_id','task_id','task_name','row_no','labels','rationale','evidence','thinking','attempt_outputs','status','error','raw','attempts','seconds','prompt_tokens','completion_tokens']
+    meta=['composite_id','composite_name','member_key','task_revision','request_ids','component_results','configuration','self_reported_confidence','alternative_interpretations','candidate_interpretations','seed','fallback_used','job_id','task_id','task_name','row_no','labels','rationale','evidence','thinking','attempt_outputs','status','error','raw','attempts','seconds','prompt_tokens','completion_tokens']
     fields=['source.'+c for c in columns]+['prediction.'+c for c in meta]
-    integer={'seed','row_no','attempts','prompt_tokens','completion_tokens'}
+    integer={'seed','row_no','task_revision','attempts','prompt_tokens','completion_tokens'}
     schema=pa.schema([(f,pa.bool_() if f=='prediction.fallback_used' else pa.int64() if f.startswith('prediction.') and f[11:] in integer else pa.float64() if f in ('prediction.seconds','prediction.self_reported_confidence') else pa.string()) for f in fields])
     with ExitStack() as stack:
         csvfile=stack.enter_context((staging/'results.csv').open('w',encoding='utf-8-sig',newline=''))

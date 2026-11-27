@@ -12,7 +12,7 @@ from pathlib import Path
 from .db import connect, dumps, uid
 from .evaluation import gold_labels, TERMINAL
 from .jobs import snapshot_for, enqueue
-from .models import GoldSet, NewEvaluation, Task, validate_labels
+from .models import GoldSet, NewEvaluation, Task, CompositeTask, load_task, validate_labels
 
 router = APIRouter(prefix='/api', tags=['Evaluation'])
 
@@ -56,7 +56,13 @@ def save_gold(spec: GoldSet, edit_id=None):
         limit = int(os.environ.get('CCA_LAB_MAX_EVAL_ROWS','50000'))
         if dataset['total'] > limit:
             raise HTTPException(422,f'Evaluation datasets are limited to {limit} rows')
-        if not {spec.doc_id_column,spec.text_column,spec.gold_column}.issubset(json.loads(dataset['columns_json'])):
+        required={spec.doc_id_column}
+        if spec.members:
+            for member in spec.members.values():
+                required.update([member.text_column,member.gold_column])
+                if member.context_column:required.add(member.context_column)
+        else:required.update([spec.text_column,spec.gold_column])
+        if not required.issubset(json.loads(dataset['columns_json'])):
             raise HTTPException(422,'Column mapping contains unknown columns')
         existing = fetch(db, 'gold_sets', edit_id) if edit_id else None
         used = existing and db.execute('SELECT 1 FROM evaluations WHERE gold_id=? LIMIT 1', (edit_id,)).fetchone()
@@ -74,14 +80,18 @@ def save_gold(spec: GoldSet, edit_id=None):
             doc_id = data[spec.doc_id_column].strip()
             if not doc_id or doc_id in seen:
                 raise HTTPException(422,f"Row {row['row_no']}: doc_id is empty or duplicated")
-            if not data[spec.text_column].strip():
-                raise HTTPException(422,f"Row {row['row_no']}: text is empty")
+            mappings=spec.members or {'':spec}
+            for key,member in mappings.items():
+                if not data[member.text_column].strip():
+                    raise HTTPException(422,f"Row {row['row_no']}, member '{key}': text is empty")
             seen.add(doc_id)
             try:
-                labels = gold_labels(data[spec.gold_column],spec)
+                labels = {key:gold_labels(data[member.gold_column],member) for key,member in spec.members.items()} if spec.members else gold_labels(data[spec.gold_column],spec)
             except ValueError as exc:
                 raise HTTPException(422,f"Row {row['row_no']}: {exc}") from exc
-            counts.update(labels)
+            if spec.members:
+                for key,values in labels.items():counts.update(key+'::'+label for label in values)
+            else:counts.update(labels)
             db.execute('INSERT INTO gold_rows VALUES(?,?,?,?)',(id,row['row_no'],doc_id,dumps(labels)))
         db.execute('UPDATE gold_sets SET label_counts=? WHERE id=?',(dumps(dict(counts)),id))
     return {'id':id, 'revised_from':edit_id if used else None}
@@ -93,7 +103,9 @@ def gold_preview(id: str):
         gold = fetch(db,'gold_sets',id)
         spec = json.loads(gold['spec'])
         rows = db.execute('SELECT g.*,r.data FROM gold_rows g JOIN records r ON r.dataset_id=? AND r.row_no=g.row_no WHERE g.gold_id=? ORDER BY g.row_no LIMIT 10',(gold['dataset_id'],id)).fetchall()
-    return [{'doc_id':r['doc_id'],'row_no':r['row_no'],'text':json.loads(r['data'])[spec['text_column']],'gold_labels':json.loads(r['labels'])} for r in rows]
+    return [{'doc_id':r['doc_id'],'row_no':r['row_no'],'text':
+             {k:json.loads(r['data'])[v['text_column']] for k,v in spec['members'].items()} if spec.get('members') else json.loads(r['data'])[spec['text_column']],
+             'gold_labels':json.loads(r['labels'])} for r in rows]
 
 
 @router.post('/evaluations',status_code=201)
@@ -103,19 +115,32 @@ def create_evaluation(spec: NewEvaluation):
         gold = fetch(db,'gold_sets',spec.gold_id)
         mapping = json.loads(gold['spec'])
         task_row = fetch(db,'tasks',spec.task_id)
-        task = Task.model_validate_json(task_row['spec'])
-        if mapping['mode'] != task.mode:
+        task = load_task(task_row['spec'])
+        composite=isinstance(task,CompositeTask)
+        if composite:
+            if set(mapping.get('members',{})) != {m.key for m in task.composite.members}:
+                raise HTTPException(422,'Select a composite gold registration with exactly the same member keys as the task')
+            for member in task.composite.members:
+                if mapping['members'][member.key]['mode'] != member.task.mode:
+                    raise HTTPException(422,f"Member '{member.key}': gold labels and codebook must use the same label mode")
+        elif mapping.get('members'):
+            raise HTTPException(422,'Composite gold registrations require a composite task; choose a matching task or ordinary gold registration')
+        elif mapping['mode'] != task.mode:
             raise HTTPException(422,'Gold dataset and task must use the same label mode')
         # Verify every gold assignment, including empty label sets, before enqueuing any request.
         for row in db.execute('SELECT row_no,labels FROM gold_rows WHERE gold_id=?',(spec.gold_id,)):
             try:
-                validate_labels(json.loads(row['labels']),task)
+                if composite:
+                    for member in task.composite.members:
+                        try:validate_labels(json.loads(row['labels'])[member.key],member.task)
+                        except ValueError as exc:raise ValueError(f"Member '{member.key}': {exc}") from exc
+                else:validate_labels(json.loads(row['labels']),task)
             except ValueError as exc:
                 raise HTTPException(422,f"Gold-Row {row['row_no']} does not match task: {exc}") from exc
         dataset = fetch(db,'datasets',gold['dataset_id'])
         profiles = {v.profile_id:fetch(db,'profiles',v.profile_id) for v in spec.variants}
         id, now = uid(),time.time()
-        db.execute('INSERT INTO evaluations(id,name,gold_id,task_snapshot,created) VALUES(?,?,?,?,?)',(id,spec.name,spec.gold_id,dumps({'task':{'codebook':task.codebook},'task_id':task_row['id'],'task_revision':task_row['revision']}),now))
+        db.execute('INSERT INTO evaluations(id,name,gold_id,task_snapshot,created) VALUES(?,?,?,?,?)',(id,spec.name,spec.gold_id,dumps({'task':task.model_dump(),'task_id':task_row['id'],'task_revision':task_row['revision']}),now))
         jobs = []
         ordinal = 0
         for variant in spec.variants:
@@ -123,7 +148,8 @@ def create_evaluation(spec: NewEvaluation):
             for seed in seeds:
                 query = variant.query.model_copy(update={'seed': seed})
                 try:
-                    snapshot = snapshot_for(task_row,profiles[variant.profile_id],query,mapping['text_column'],mapping.get('context_column'))
+                    bindings={k:{'text_column':v['text_column'],'context_column':v.get('context_column')} for k,v in mapping.get('members',{}).items()}
+                    snapshot = snapshot_for(task_row,profiles[variant.profile_id],query,mapping['text_column'],mapping.get('context_column'),bindings)
                 except ValueError as exc:
                     raise HTTPException(422,str(exc)) from exc
                 run_name = variant.name + (f' · seed={seed}' if len(seeds)>1 else '')
@@ -211,8 +237,11 @@ def ready_report(id):
 
 
 @router.get('/evaluations/{id}/report')
-def report(id: str,scope: Literal['valid','common']='common',format: Literal['json','csv','class_csv','html','zip']='json'):
+def report(id: str,scope: Literal['valid','common']='common',format: Literal['json','csv','class_csv','html','zip']='json',member: str|None=None):
     result = ready_report(id)
+    from .composite_reports import select_report
+    try:result=select_report(result,member)
+    except ValueError as exc:raise HTTPException(422,str(exc)) from exc
     from .reports import table_csv, html_report, report_zip
     headers = {'Content-Disposition':f'attachment; filename="evaluation-{id}-{scope}.{format if format!="class_csv" else "classes.csv"}"'}
     if format == 'json':
@@ -226,10 +255,11 @@ def report(id: str,scope: Literal['valid','common']='common',format: Literal['js
 
 
 @router.get('/evaluations/{id}/chart')
-def chart(id: str,scope: Literal['valid','common']='common',kind: Literal['overview','classes','confusion']='overview',metric: str='f1_macro',job_id: str|None=None,format: Literal['svg','png']='svg'):
+def chart(id: str,scope: Literal['valid','common']='common',kind: Literal['overview','classes','confusion']='overview',metric: str='f1_macro',job_id: str|None=None,format: Literal['svg','png']='svg',member: str|None=None):
     from .reports import render_chart
     try:
-        content = render_chart(ready_report(id),scope,kind,metric,job_id,format)
+        from .composite_reports import select_report
+        content = render_chart(select_report(ready_report(id),member),scope,kind,metric,job_id,format)
     except ValueError as exc:
         raise HTTPException(422,str(exc)) from exc
     return Response(content,media_type='image/svg+xml' if format=='svg' else 'image/png',headers={'Content-Disposition':f'inline; filename="evaluation-{id}-{scope}-{kind}.{format}"'})
@@ -245,6 +275,10 @@ def prediction_rows(id, job_id=None, after=0, limit=None):
         runs = [r for r in runs if r['job_id']==job_id]
         if not runs:
             raise HTTPException(404,'Variant does not belong to this evaluation')
+    if 'composite' in json.loads(evaluation['task_snapshot'])['task']:
+        from .composite_reports import prediction_rows as composite_rows
+        yield from composite_rows(evaluation,gold,runs,job_id,after,limit)
+        return
     for run in runs:
         cursor,emitted = after,0
         while True:

@@ -117,7 +117,7 @@ class Profile(StrictModel):
 
 class Query(StrictModel):
     prompt_compiler: Literal["roles", "system"] = "roles"
-    prompt_protocol: Literal["experiment-v3"] = "experiment-v3"
+    prompt_protocol: Literal["experiment-v3", "composite-v1"] = "experiment-v3"
     model: str = Field(min_length=1, max_length=300)
     concurrency: int = Field(default=4, ge=1, le=128)
     retries: int = Field(default=3, ge=0, le=10)
@@ -137,6 +137,7 @@ class Query(StrictModel):
     thinking: ThinkingLevel = "default"
     default_label: str | None = None
     strategy: Literal["joint", "binary"] = "joint"
+    task_execution: Literal["independent", "combined"] = "independent"
     batch_size: int = Field(default=1, ge=1, le=100)
     use_context: bool = False
     max_context_chars: int = Field(default=30000, ge=1, le=1000000)
@@ -156,9 +157,30 @@ class NewJob(StrictModel):
     task_id: str
     dataset_id: str
     profile_id: str
-    text_column: str
+    text_column: str = "text"
     context_column: str | None = None
+    member_mappings: dict[str, "MemberMapping"] = Field(default_factory=dict)
     query: Query
+
+
+class MemberMapping(StrictModel):
+    text_column: str = Field(min_length=1)
+    context_column: str | None = None
+
+
+class MemberGold(MemberMapping):
+    gold_column: str = Field(min_length=1)
+    mode: Literal["single", "multi"] = "single"
+    separator: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=16)] = "|"
+    allow_empty: bool = False
+
+    @model_validator(mode="after")
+    def columns(self):
+        if self.text_column == self.gold_column or self.context_column in {self.text_column, self.gold_column}:
+            raise ValueError("Text, gold and context must use separate columns within each member")
+        if self.mode == "single" and self.allow_empty:
+            raise ValueError("Empty gold labels are only allowed for multi-label members")
+        return self
 
 
 class GoldSet(StrictModel):
@@ -171,9 +193,18 @@ class GoldSet(StrictModel):
     mode: Literal["single", "multi"] = "single"
     separator: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=16)] = "|"
     allow_empty: bool = False
+    members: dict[str, MemberGold] = Field(default_factory=dict, max_length=50)
 
     @model_validator(mode="after")
     def distinct_columns(self):
+        if self.members:
+            for key, member in self.members.items():
+                if self.doc_id_column in {member.text_column, member.gold_column, member.context_column}:
+                    raise ValueError(f"Member '{key}': document ID must use a separate column")
+            gold_columns = {m.gold_column for m in self.members.values()}
+            if any(m.text_column in gold_columns or m.context_column in gold_columns for m in self.members.values()):
+                raise ValueError("Gold columns must never be mapped as text or context for any member")
+            return self
         if len({self.doc_id_column, self.text_column, self.gold_column}) != 3:
             raise ValueError("doc_id, text and gold_label must be distinct columns")
         if self.context_column and self.context_column in {self.doc_id_column,self.text_column,self.gold_column}:
@@ -231,8 +262,9 @@ class NewPrediction(RepeatedRuns):
     name: str = Field(min_length=1, max_length=200)
     dataset_id: str
     task_ids: list[str] = Field(min_length=1, max_length=50)
-    text_column: str
+    text_column: str = "text"
     context_column: str | None = None
+    member_mappings: dict[str, MemberMapping] = Field(default_factory=dict)
     variants: list[Variant] = Field(default_factory=list, max_length=50)
 
     @model_validator(mode="after")
@@ -247,5 +279,57 @@ class NewPrediction(RepeatedRuns):
         if len(values) != len(set(values)):
             raise ValueError("Choose each task only once")
         return values
+
+
+DEFAULT_COMPOSITE_INSTRUCTIONS = (
+    "No specific dependency between the named input fields or task decisions is assumed. "
+    "Apply each codebook to its own target, using shared context only as permitted by its coding rules. "
+    "Do not invent dependencies or force agreement between task outputs."
+)
+
+
+class TaskMember(StrictModel):
+    key: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+    task_id: str = Field(min_length=1)
+    task_revision: int | None = Field(default=None, ge=1, le=2**63-1)
+    task: Task | None = None
+
+    @field_validator("key")
+    @classmethod
+    def safe_key(cls, value):
+        if value in {"constructor", "prototype", "__proto__"}:
+            raise ValueError("Choose a different member key")
+        return value
+
+
+class CompositeDefinition(StrictModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str = ""
+    instructions: str = Field(default=DEFAULT_COMPOSITE_INSTRUCTIONS, min_length=1)
+    members: list[TaskMember] = Field(min_length=1, max_length=50)
+    examples: list[dict] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def unique_members(self):
+        if len({m.key for m in self.members}) != len(self.members):
+            raise ValueError("Each composite member needs a unique key")
+        return self
+
+
+class CompositeTask(StrictModel):
+    composite: CompositeDefinition
+
+    @property
+    def name(self): return self.composite.title
+
+
+def load_task(spec):
+    if isinstance(spec, str):
+        import json
+        spec = json.loads(spec)
+    return CompositeTask.model_validate(spec) if "composite" in spec else Task.model_validate(spec)
+
+
+NewJob.model_rebuild()
 
 

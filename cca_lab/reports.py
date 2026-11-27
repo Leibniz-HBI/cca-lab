@@ -26,7 +26,7 @@ def metric_rows(report,scope,classes=False,individual=False):
     rows=source['runs'] if individual else source['groups']
     for run in rows:
         query=run['snapshot']['query']
-        base={'variant':run['variant'],'model':query['model'],'temperature':query['temperature'],'strategy':query.get('strategy','joint'),'batch_size':query.get('batch_size',1),'use_context':query.get('use_context',False),'rationale':query.get('rationale'),'evidence':query.get('evidence'),'alternatives':query.get('alternatives'),'confidence_enabled':query.get('confidence'),'thinking':query.get('thinking'),
+        base={'variant':run['variant'],'member_key':report.get('selected_member'),'task_execution':query.get('task_execution','independent'),'model':query['model'],'temperature':query['temperature'],'strategy':query.get('strategy','joint'),'batch_size':query.get('batch_size',1),'use_context':query.get('use_context',False),'rationale':query.get('rationale'),'evidence':query.get('evidence'),'alternatives':query.get('alternatives'),'confidence_enabled':query.get('confidence'),'thinking':query.get('thinking'),
               'seeds':json.dumps(run.get('seeds',[query.get('seed')])),'scope':scope,
               'runs':run.get('repeat_n',1),'expected_runs':run.get('expected_runs',1),'excluded_runs':run.get('excluded_runs',0)}
         def add(values,sd,counts):
@@ -201,7 +201,7 @@ def html_report(report,scope):
 <script>{sorting_script}</script></body></html>'''
 
 
-PREDICTION_FIELDS=['component_results','self_reported_confidence','alternative_interpretations','candidate_interpretations','seed','fallback_used','variant','job_id','row_no','doc_id','text','gold_labels','predicted_labels','exact_match','status','error','rationale','evidence','thinking','raw','attempt_outputs','attempts','seconds']
+PREDICTION_FIELDS=['composite_id','member_key','task_id','task_revision','request_ids','component_results','self_reported_confidence','alternative_interpretations','candidate_interpretations','seed','fallback_used','variant','job_id','row_no','doc_id','text','gold_labels','predicted_labels','exact_match','status','error','rationale','evidence','thinking','raw','attempt_outputs','attempts','seconds']
 
 
 def prediction_chunks(id,format='csv'):
@@ -236,6 +236,11 @@ def report_zip(report,scope):
             archive.writestr('metrics.csv',table_csv(report,scope))
             archive.writestr('individual_runs.csv',csv_text(metric_rows(report,scope,individual=True)))
             archive.writestr('per_class.csv',table_csv(report,scope,True))
+            for member_key,member_report in report.get('members',{}).items():
+                archive.writestr('members/'+member_key+'/metrics.csv',table_csv(member_report,scope))
+                archive.writestr('members/'+member_key+'/per_class.csv',table_csv(member_report,scope,True))
+                archive.writestr('members/'+member_key+'/individual_runs.csv',csv_text(metric_rows(member_report,scope,individual=True)))
+                archive.writestr('members/'+member_key+'/report.html',html_report(member_report,scope))
             from .uncertainty import confidence_chart, agreement_chunks, experiment_runs
             archive.writestr('confidence_metrics.csv',csv_text(confidence_rows(report,scope)))
             archive.writestr('confidence.json',json.dumps([{'group_id':g['group_id'],'name':g['variant'],'confidence':g.get('confidence')} for g in report['scopes'][scope]['groups']],allow_nan=False))

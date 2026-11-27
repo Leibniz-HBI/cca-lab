@@ -4,6 +4,8 @@ A Python workbench for reproducible LLM-based content analysis using CCA Schema 
 
 ## Core features
 
+- Reusable composite tasks group named CCA codebooks and target columns. Compare isolated, contextual independent and combined prompting using the same configuration/seed builder. Per-member metrics and overall exact-match accuracy preserve task boundaries. See [COMPOSITES.md](COMPOSITES.md).
+
 - Username/password accounts, site administration, and isolated project workspaces with admin, regular-user and view-only memberships. See [ACCOUNTS_PROJECTS.md](ACCOUNTS_PROJECTS.md).
 
 - English navigation, forms, feedback, reports and charts. Existing user-authored tasks and texts retain their original language.
@@ -13,7 +15,7 @@ A Python workbench for reproducible LLM-based content analysis using CCA Schema 
 - Sort result tables by clicking column headers (click again to reverse). Numeric means sort numerically, unavailable values remain last, and sort choices survive table refreshes. Sorting also works in downloaded HTML reports.
 - Individual-run error statistics: frequencies by exact error message, affected documents and final outcomes (recovered, failed, fallback). Counts include failed document/category attempts from committed results, not distinct HTTP requests; documents may occur under multiple messages. Detailed error logs remain available.
 - Evaluation runtime comparison: active time, elapsed time, document throughput, successful document throughput, mean per-document latency and output-token throughput, alongside quality metrics.
-- **Prediction** workspace: select one dataset and multiple tasks. Each task produces an independent job. The worker saves combined CSV, JSON, JSONL, Parquet and manifest files on disk for repeated downloads.
+- **Prediction** workspace: select one dataset and multiple tasks. Each selected ordinary or composite task produces a job per configuration/seed; composite members can be prompted independently or together. The worker saves combined CSV, JSON, JSONL, Parquet and manifest files on disk for repeated downloads.
 
 For installation and updating from 0.13.0, see [UPGRADE.md](UPGRADE.md). Evaluation details are in [EVALUATION.md](EVALUATION.md), and verification evidence is in [VALIDATION.md](VALIDATION.md).
 
@@ -91,7 +93,7 @@ The profile stores the **name** of an API-key environment variable, not its valu
 
 ## Task and result schema
 
-Tasks contain a standards-compliant `codebook`, with identity, version, description, instructions, unit of analysis, classification mode, categories and examples. Category `id` is the prediction value; `label` is the display name. All examples are standard top-level CCA examples. Rationale, evidence, confidence, alternative interpretations, thinking and fallback settings belong to experiment configurations. Multi-label tasks accept empty label sets. Include ambiguity handling in coding instructions or category notes. See [CCA.md](CCA.md).
+Ordinary tasks contain a standards-compliant `codebook`, with identity, version, description, instructions, unit of analysis, classification mode, categories and examples. Composite tasks group pinned ordinary codebooks without changing that standard. Category `id` is the prediction value; `label` is the display name. Ordinary examples are standard top-level CCA examples; optional complete composite examples are CCA-Lab metadata. Rationale, evidence, confidence, alternative interpretations, thinking and fallback settings belong to experiment configurations. Multi-label tasks accept empty label sets. Include ambiguity handling in coding instructions or category notes. See [CCA.md](CCA.md) and [COMPOSITES.md](COMPOSITES.md).
 
 When evidence and rationale are enabled (candidate comparison and confidence disabled):
 

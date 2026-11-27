@@ -8,8 +8,9 @@ const experimentFields=[
  ['thinking','Thinking','default','Server/model-specific thinking control. Select several comma-separated levels: default, off, on, minimal, low, medium, high, max.'],
  ['seeds','Seeds','9721','Comma-separated seeds create repeated runs of each configuration. Blank uses seed 9721.']]],
  ['Classification and context',[
+ ['task_execution','Task execution','independent','Independent: one task per request. Combined: all composite members in one request; requires full-codebook category strategy.','execution'],
  ['strategy','Classification strategy','joint','Joint: all categories in one decision. Binary: one category per request; only multi-label tasks support binary.','strategy'],
- ['use_context','Include document context',false,'Use the mapped context column before the target text. Context never contributes evidence spans.','boolean']]],
+ ['use_context','Include document context',false,'Ordinary tasks: use the mapped context column. Independent composite tasks: include the other mapped targets as context. Combined execution always sees all targets; this switch adds optional mapped context. Evidence still comes from the respective target.','boolean']]],
  ['Response content',[
  ['rationale','Rationale',false,'Generate a concise explanation of the coding decision.','boolean'],
  ['evidence','Evidence',false,'Extract exact target-text spans. Quotes from context or other samples are rejected.','boolean'],
@@ -34,12 +35,13 @@ function infoIcon(text){return `<span class="option-help" tabindex="0" role="but
 function experimentField([key,label,value,help,type]){
  let control;
  if(type==='boolean')control=`<select name="config_${key}"><option value="false">Off</option><option value="true">On</option><option value="both">Compare both</option></select>`;
- else if(type==='strategy')control=`<select name="config_${key}"><option value="joint">Joint labels</option><option value="binary">Per-category binary</option><option value="both">Compare both</option></select>`;
+ else if(type==='strategy')control=`<select name="config_${key}"><option value="joint">Full codebook (joint labels)</option><option value="binary">Per-category binary</option><option value="both">Compare both</option></select>`;
+ else if(type==='execution')control=`<select name="config_${key}"><option value="independent">Independent tasks</option><option value="combined">Combined tasks</option><option value="both">Compare both</option></select>`;
  else control=`<input name="config_${key}" value="${esc(value)}" autocomplete="off">`;
  return `<label><span>${label} ${infoIcon(help)}</span>${control}</label>`;
 }
 function configurationBuilder(){
- return `<section class="experiment-builder"><div class="section-title"><h3>Experiment configurations</h3><span class="small">Generate, review, then start</span></div><p class="small">Compare settings using “Compare both” or comma-separated values. Seeds repeat each configuration. All combinations are generated explicitly below.</p><div class="grid compiler-grid"><label>Connection ${infoIcon('Select the API connection for configurations generated from these settings.')}<select name="config_profile">${state.profiles.map(p=>option(p.id,p.spec.name)).join('')}</select></label><label>Available models ${infoIcon('Select one or more models. Each selected model creates configurations.')}<select name="config_models" multiple size="3"></select></label><label>Manual model IDs ${infoIcon('Comma-separated model IDs, in addition to selected models.')}<input name="config_manual_models"></label><label>Prompt compiler ${infoIcon("User/assistant roles uses example dialogue turns. Single system message puts annotated reference examples in the system message; target samples remain in the final user message. Compare both generates separate experiments.")}<select name="config_prompt_compiler"><option value="roles">User/assistant roles</option><option value="system">Single system message</option><option value="both">Compare both</option></select></label></div><p id="config-model-hint" class="small"></p><label>Configuration name prefix ${infoIcon('Optional descriptive prefix for generated configuration names.')}<input name="config_name"></label>${experimentFields.map(([title,fields],i)=>`<details class="config-section" ${i<3?'open':''}><summary>${title}</summary><div class="grid">${fields.map(experimentField).join('')}</div></details>`).join('')}<details class="config-section"><summary>Provider-specific parameters</summary><label>Additional API parameters ${infoIcon('JSON object sent to the provider. Controlled fields cannot be overridden. Thinking options depend on the server.')}<textarea name="config_extra_body">{}</textarea></label></details><div class="actions spaced"><button type="button" data-action="config-generate">Generate configurations</button><button type="button" data-action="config-clear">Clear configurations</button></div><div id="configurations-table"></div><div id="query-estimate" class="notice" aria-live="polite"></div><details class="config-section"><summary>Prompt preview</summary><div class="grid"><label>Configuration ${infoIcon('Preview the exact effective settings of a generated configuration.')}<select name="preview_variant"></select></label><label>Task ${infoIcon('Select the task to preview when predicting with multiple tasks.')}<select name="preview_task"></select></label><label>Binary category ${infoIcon('Only this category definition is included in binary mode. Ignored for joint mode.')}<select name="preview_category"></select></label><label>Rows after ${infoIcon('Read dataset rows after this row number, starting with 0 for the first batch.')}<input name="preview_after" type="number" min="0" value="0"></label></div><button type="button" data-action="config-preview">Generate preview</button><div id="configuration-preview" hidden></div></details></section>`;
+ return `<section class="experiment-builder"><div class="section-title"><h3>Experiment configurations</h3><span class="small">Generate, review, then start</span></div><p class="small">Compare settings using “Compare both” or comma-separated values. Seeds repeat each configuration. All combinations are generated explicitly below.</p><div class="grid compiler-grid"><label>Connection ${infoIcon('Select the API connection for configurations generated from these settings.')}<select name="config_profile">${state.profiles.map(p=>option(p.id,p.spec.name)).join('')}</select></label><label>Available models ${infoIcon('Select one or more models. Each selected model creates configurations.')}<select name="config_models" multiple size="3"></select></label><label>Manual model IDs ${infoIcon('Comma-separated model IDs, in addition to selected models.')}<input name="config_manual_models"></label><label>Prompt compiler ${infoIcon("User/assistant roles uses example dialogue turns. Single system message puts annotated reference examples in the system message; target samples remain in the final user message. Compare both generates separate experiments.")}<select name="config_prompt_compiler"><option value="roles">User/assistant roles</option><option value="system">Single system message</option><option value="both">Compare both</option></select></label></div><p id="config-model-hint" class="small"></p><label>Configuration name prefix ${infoIcon('Optional descriptive prefix for generated configuration names.')}<input name="config_name"></label>${experimentFields.map(([title,fields],i)=>`<details class="config-section" ${i<3?'open':''}><summary>${title}</summary><div class="grid">${fields.map(experimentField).join('')}</div></details>`).join('')}<details class="config-section"><summary>Provider-specific parameters</summary><label>Additional API parameters ${infoIcon('JSON object sent to the provider. Controlled fields cannot be overridden. Thinking options depend on the server.')}<textarea name="config_extra_body">{}</textarea></label></details><div class="actions spaced"><button type="button" data-action="config-generate">Generate configurations</button><button type="button" data-action="config-clear">Clear configurations</button></div><div id="configurations-table"></div><div id="query-estimate" class="notice" aria-live="polite"></div><details class="config-section"><summary>Prompt preview</summary><div class="grid"><label>Configuration ${infoIcon('Preview the exact effective settings of a generated configuration.')}<select name="preview_variant"></select></label><label>Task ${infoIcon('Select the task to preview when predicting with multiple tasks.')}<select name="preview_task"></select></label><label>Member / binary category ${infoIcon('Choose a member for independent composite previews, and a category for binary strategy. Combined execution previews every member.')}<select name="preview_category"></select></label><label>Rows after ${infoIcon('Read dataset rows after this row number, starting with 0 for the first batch.')}<input name="preview_after" type="number" min="0" value="0"></label></div><button type="button" data-action="config-preview">Generate preview</button><div id="configuration-preview" hidden></div></details></section>`;
 }
 let modelListRequest=0;
 async function configModels(){
@@ -61,9 +63,10 @@ function selectedExperimentTasks(){
  return state.tasks.filter(t=>ids.includes(t.id));
 }
 function experimentMapping(){
- if(edit.kind==='evaluation'){const gold=state.goldSets.find(g=>g.id===$('[name=gold_id]').value);return {dataset_id:gold.spec.dataset_id,text_column:gold.spec.text_column,context_column:gold.spec.context_column||null,total:gold.total};}
+ if(edit.kind==='evaluation'){const gold=state.goldSets.find(g=>g.id===$('[name=gold_id]').value);return {dataset_id:gold.spec.dataset_id,text_column:gold.spec.text_column,context_column:gold.spec.context_column||null,member_mappings:Object.fromEntries(Object.entries(gold.spec.members||{}).map(([k,v])=>[k,{text_column:v.text_column,context_column:v.context_column||null}])),total:gold.total};}
  const dataset=state.datasets.find(d=>d.id===$('[name=dataset_id]').value);
- return {dataset_id:dataset.id,text_column:$('[name=text_column]').value,context_column:$('[name=context_column]').value||null,total:dataset.total};
+ const member_mappings=Object.fromEntries([...new Set(selectedExperimentTasks().flatMap(t=>t.spec.composite?.members.map(m=>m.key)||[]))].map(key=>[key,{text_column:$('[name=member_text_'+key+']')?.value||'',context_column:$('[name=member_context_'+key+']')?.value||null}]));
+ return {dataset_id:dataset.id,text_column:$('[name=text_column]').value,context_column:$('[name=context_column]').value||null,member_mappings,total:dataset.total};
 }
 function configurationValues(){
  const compiler=$('[name=config_prompt_compiler]').value;
@@ -73,6 +76,7 @@ function configurationValues(){
   if(key==='seeds'){values.seeds=parseSeedInput(raw)||[9721];continue;}
   if(type==='boolean')values[key]=raw==='both'?[false,true]:[raw==='true'];
   else if(type==='strategy')values[key]=raw==='both'?['joint','binary']:[raw];
+  else if(type==='execution')values[key]=raw==='both'?['independent','combined']:[raw];
   else if(key==='default_label')values[key]=[raw||null];
   else {if(raw.split(',').some(x=>!x.trim()))throw Error('Empty value in '+key);values[key]=[...new Set(raw.split(',').map(x=>numericExperimentFields.has(key)?Number(x.trim()):x.trim()))];if(!raw||values[key].some(x=>x===''||typeof x==='number'&&!Number.isFinite(x)))throw Error('Invalid '+key);}
  }
@@ -97,19 +101,19 @@ function generateConfigurations(){
  editingVariant=null;renderConfigurations();
 }
 function renderConfigurations(){
- $('#configurations-table').innerHTML=experimentVariants.length?`<div class="table-wrap"><table><thead><tr><th>Configuration</th><th>Response fields</th><th>Seeds</th><th>Actions</th></tr></thead><tbody>${experimentVariants.map((v,i)=>`<tr><td><input aria-label="Configuration name" data-config-name="${i}" value="${esc(v.name)}"><span class="muted">${esc(state.profiles.find(p=>p.id===v.profile_id)?.spec.name||'Saved connection')} · ${esc(v.query.model)} · ${esc(v.query.strategy)} · batch ${v.query.batch_size} · context ${v.query.use_context?'on':'off'}</span></td><td>${['rationale','evidence','alternatives','confidence'].filter(k=>v.query[k]).join(', ')||'Labels only'}<details><summary>All settings</summary><pre>${esc(JSON.stringify(v.query,null,2))}</pre></details></td><td>${esc(v.seeds.join(', '))}</td><td><button type="button" data-action="config-edit" data-index="${i}">Edit</button><button type="button" data-action="config-duplicate" data-index="${i}">Duplicate</button><button type="button" data-action="config-remove" data-index="${i}">Remove</button></td></tr>`).join('')}</tbody></table></div>`:'<p class="muted">No configurations yet. Generate configurations above.</p>';
- $('[name=preview_variant]').innerHTML=experimentVariants.map((v,i)=>option(i,v.name)).join('');updatePreviewTasks();queryEstimate();
+ $('#configurations-table').innerHTML=experimentVariants.length?`<div class="table-wrap"><table><thead><tr><th>Configuration</th><th>Response fields</th><th>Seeds</th><th>Actions</th></tr></thead><tbody>${experimentVariants.map((v,i)=>`<tr><td><input aria-label="Configuration name" data-config-name="${i}" value="${esc(v.name)}"><span class="muted">${esc(state.profiles.find(p=>p.id===v.profile_id)?.spec.name||'Saved connection')} · ${esc(v.query.model)} · ${esc(v.query.strategy)} · ${esc(v.query.task_execution||'independent')} tasks · batch ${v.query.batch_size} · context ${v.query.use_context?'on':'off'}</span></td><td>${['rationale','evidence','alternatives','confidence'].filter(k=>v.query[k]).join(', ')||'Labels only'}<details><summary>All settings</summary><pre>${esc(JSON.stringify(v.query,null,2))}</pre></details></td><td>${esc(v.seeds.join(', '))}</td><td><button type="button" data-action="config-edit" data-index="${i}">Edit</button><button type="button" data-action="config-duplicate" data-index="${i}">Duplicate</button><button type="button" data-action="config-remove" data-index="${i}">Remove</button></td></tr>`).join('')}</tbody></table></div>`:'<p class="muted">No configurations yet. Generate configurations above.</p>';
+ $('[name=preview_variant]').innerHTML=experimentVariants.map((v,i)=>option(i,v.name)).join('');updatePreviewTasks();queryEstimate();validateExperimentSelections();
 }
 function updatePreviewTasks(){
  if(!$('[name=preview_task]'))return;
  const previous=$('[name=preview_task]').value;
- $('[name=preview_task]').innerHTML=selectedExperimentTasks().map(t=>option(t.id,t.spec.codebook.title,previous)).join('');updatePreviewCategories();
+ $('[name=preview_task]').innerHTML=selectedExperimentTasks().map(t=>option(t.id,taskTitle(t.spec),previous)).join('');updatePreviewCategories();
 }
-function updatePreviewCategories(){const task=selectedExperimentTasks().find(t=>t.id===$('[name=preview_task]').value);$('[name=preview_category]').innerHTML=(task?.spec.codebook.task.categories||[]).map(c=>option(c.id,c.id+' · '+c.label)).join('');}
+function updatePreviewCategories(){const task=selectedExperimentTasks().find(t=>t.id===$('[name=preview_task]').value),variant=experimentVariants[Number($('[name=preview_variant]').value)];const choices=task?.spec.composite?task.spec.composite.members.flatMap(m=>(variant?.query.strategy==='binary'?m.task.codebook.task.categories:[{id:'',label:'Full codebook'}]).map(c=>option(JSON.stringify([m.key,c.id]),m.key+(c.id?' · '+c.id:'')))):(task?.spec.codebook?.task.categories||[]).map(c=>option(c.id,c.id+' · '+c.label));$('[name=preview_category]').innerHTML=choices.join('');}
 function queryEstimate(){
  const box=$('#query-estimate');if(!box||!$('#editor').open||!['job','prediction','evaluation'].includes(edit.kind))return;
  try{const mapping=experimentMapping(),tasks=selectedExperimentTasks();let planned=0,maximum=0,runs=0,decisions=0;
- for(const v of experimentVariants)for(const t of tasks){const c=v.query.strategy==='binary'?t.spec.codebook.task.categories.length:1,n=v.seeds.length;runs+=n;planned+=Math.ceil(mapping.total/v.query.batch_size)*c*n;decisions+=mapping.total*c*n;maximum+=mapping.total*c*n*(v.query.retries+1);}
+ for(const v of experimentVariants)for(const t of tasks){const c=t.spec.composite?(v.query.task_execution==='combined'?1:t.spec.composite.members.reduce((n,m)=>n+(v.query.strategy==='binary'?m.task.codebook.task.categories.length:1),0)):(v.query.strategy==='binary'?t.spec.codebook.task.categories.length:1),n=v.seeds.length;runs+=n;planned+=Math.ceil(mapping.total/v.query.batch_size)*c*n;decisions+=mapping.total*c*n;maximum+=mapping.total*c*n*(v.query.retries+1);}
  box.innerHTML=`<strong>Planned LLM queries: ${num(planned)}</strong><p>${num(mapping.total)} source documents · ${tasks.length} tasks · ${experimentVariants.length} configurations · ${runs} seed runs<br>${num(mapping.total*runs)} document classifications · ${num(decisions)} category/joint decisions</p><small>Nominal requests before character-based batch splits and retries. At most ${num(maximum)} attempts if every decision needs all retries and batches split to single documents. Actual requests and costs are recorded separately. ${runs>500?'Too many runs: maximum 500.':''}</small>`;
  }catch(e){box.textContent=e.message;}
 }
@@ -121,15 +125,15 @@ function editConfiguration(index){
 async function evaluationEditor(goldId,taskId){
  if(!state.tasks.length||!state.goldSets.length||!state.profiles.length){toast('Create a task, gold registration and model connection first.');return;}
  experimentVariants=[];editingVariant=null;
- openEditor('Configure evaluation',`${input('Evaluation name','name','Model comparison','text','required')}<div class="grid">${select('Gold dataset','gold_id',state.goldSets.map(g=>option(g.id,g.spec.name,goldId)).join(''))}${select('Classification task','task_id',state.tasks.map(t=>option(t.id,t.spec.codebook.title,taskId)).join(''))}</div>${configurationBuilder()}`,'evaluation');
+ openEditor('Configure evaluation',`${input('Evaluation name','name','Model comparison','text','required')}<div class="grid">${select('Gold dataset','gold_id',state.goldSets.map(g=>option(g.id,g.spec.name,goldId)).join(''))}${select('Classification task','task_id',state.tasks.map(t=>option(t.id,taskTitle(t.spec),taskId)).join(''))}</div>${configurationBuilder()}`,'evaluation');
  $('#editor-form button[type=submit]').textContent='Start evaluation';renderConfigurations();await configModels();
 }
 async function jobEditor(prediction=false,source=null){
  const ready=state.datasets.filter(d=>d.status==='ready'&&d.total);
  if(!ready.length||(!state.tasks.length&&!source)||(!state.profiles.length&&!source)){toast('Create tasks, a model connection and an imported dataset first.');return;}
  experimentVariants=[];editingVariant=null;
- const taskSelect=source?`<p>Evaluated task: ${esc(source.snapshot.task.codebook.title)}</p>`:`<label>${prediction?'Tasks':'Task'}<select name="${prediction?'task_ids':'task_id'}" ${prediction?'multiple size="4"':''}>${state.tasks.map((t,i)=>option(t.id,t.spec.codebook.title,i===0?t.id:null)).join('')}</select></label>`;
- openEditor(prediction?'Configure prediction':'Configure classification job',`${input('Name','name',prediction?'New prediction':'New job','text','required')}<div class="grid">${select('Dataset','dataset_id',ready.map(d=>option(d.id,d.name)).join(''))}${taskSelect}${select('Text column','text_column','')}${select('Context column (optional)','context_column','')}</div>${configurationBuilder()}`,prediction?'prediction':'job');edit.source=source;
+ const taskSelect=source?`<p>Evaluated task: ${esc(taskTitle(source.snapshot.task))}</p>`:`<label>${prediction?'Tasks':'Task'}<select name="${prediction?'task_ids':'task_id'}" ${prediction?'multiple size="4"':''}>${state.tasks.map((t,i)=>option(t.id,taskTitle(t.spec),i===0?t.id:null)).join('')}</select></label>`;
+ openEditor(prediction?'Configure prediction':'Configure classification job',`${input('Name','name',prediction?'New prediction':'New job','text','required')}<div class="grid">${select('Dataset','dataset_id',ready.map(d=>option(d.id,d.name)).join(''))}${taskSelect}${select('Text column','text_column','')}${select('Context column (optional)','context_column','')}</div><div id="member-mappings"></div>${configurationBuilder()}`,prediction?'prediction':'job');edit.source=source;
  updateColumns();renderConfigurations();
  if(source){experimentVariants=[{name:source.snapshot.experiment_name||source.name,profile_id:'snapshot',query:source.snapshot.query,seeds:[source.snapshot.query.seed??9721]}];renderConfigurations();document.querySelectorAll('.experiment-builder > .grid,.experiment-builder > label,.experiment-builder > .actions,.experiment-builder > .config-section:not(:last-child)').forEach(el=>el.hidden=true);document.querySelectorAll('[data-action^=config-edit],[data-action^=config-remove],[data-action^=config-duplicate]').forEach(el=>el.hidden=true);$('#editor-body').insertAdjacentHTML('afterbegin','<p class="notice">Reusing the evaluated task, connection and configuration. Select the new dataset and remap text/context columns. Execution settings are preserved by the server.</p>');}
  else await configModels();
@@ -137,10 +141,13 @@ async function jobEditor(prediction=false,source=null){
 function updateColumns(){
  const d=state.datasets.find(d=>d.id===$('[name=dataset_id]')?.value);if(!$('[name=text_column]'))return;
  $('[name=text_column]').innerHTML=(d?.columns||[]).map(c=>option(c,c,'text')).join('');
- if($('[name=context_column]'))$('[name=context_column]').innerHTML=option('','No context')+(d?.columns||[]).map(c=>option(c,c)).join('');queryEstimate();
+ if($('[name=context_column]'))$('[name=context_column]').innerHTML=option('','No context')+(d?.columns||[]).map(c=>option(c,c)).join('');renderMemberMappings();queryEstimate();
 }
 function effectiveVariants(){
  if(!experimentVariants.length)throw Error('Generate at least one configuration.');
+ const tasks=selectedExperimentTasks(),mapping=experimentMapping();
+ const errors=experimentVariants.flatMap((v,i)=>configurationProblems(v.query,tasks,mapping).map(message=>'Configuration '+(i+1)+': '+message));
+ if(errors.length)throw Error(errors.join(' '));
  const names=new Set();return experimentVariants.map((v,i)=>{let name=v.name.trim()||'Configuration '+(i+1);if(names.has(name))name+=' #'+(i+1);names.add(name);return {...v,name};});
 }
 async function submitEvaluation(f){await api('/evaluations',{method:'POST',body:JSON.stringify({name:f.get('name'),gold_id:f.get('gold_id'),task_id:f.get('task_id'),variants:effectiveVariants()})});}
@@ -155,7 +162,10 @@ async function reuseEvaluation(id){const source=await api('/jobs/'+id);closeWork
 async function previewConfiguration(){
  const v=experimentVariants[Number($('[name=preview_variant]').value)];if(!v)throw Error('Generate a configuration first.');
  const mapping=experimentMapping();delete mapping.total;
- const result=await api('/experiments/preview',{method:'POST',body:JSON.stringify({...mapping,task_id:$('[name=preview_task]').value,profile_id:v.profile_id,query:v.query,category:v.query.strategy==='binary'?$('[name=preview_category]').value:'',after:Number($('[name=preview_after]').value),source_evaluation_job_id:edit.source?.id||null})});
+ const selected=selectedExperimentTasks().find(t=>t.id===$('[name=preview_task]').value);
+ if(selected?.spec.composite)mapping.member_mappings=Object.fromEntries(selected.spec.composite.members.filter(m=>mapping.member_mappings[m.key]).map(m=>[m.key,mapping.member_mappings[m.key]]));
+ else mapping.member_mappings={};
+ const result=await api('/experiments/preview',{method:'POST',body:JSON.stringify({...mapping,task_id:$('[name=preview_task]').value,profile_id:v.profile_id,query:v.query,category:(selectedExperimentTasks().find(t=>t.id===$('[name=preview_task]').value)?.spec.composite?v.query.task_execution!=='combined':v.query.strategy==='binary')?$('[name=preview_category]').value:'',after:Number($('[name=preview_after]').value),source_evaluation_job_id:edit.source?.id||null})});
  $('#configuration-preview').hidden=false;$('#configuration-preview').innerHTML='<p class=small>'+esc(result.note)+'</p>'+jsonViewer(result.request);
 }
 document.addEventListener('click',async e=>{const el=e.target.closest('[data-action]');if(!el)return;const a=el.dataset.action,i=Number(el.dataset.index);try{
@@ -168,6 +178,56 @@ document.addEventListener('click',async e=>{const el=e.target.closest('[data-act
  }catch(error){$('#form-error').textContent=error.message;}});
 document.addEventListener('input',e=>{if(e.target.dataset.configName!==undefined)experimentVariants[Number(e.target.dataset.configName)].name=e.target.value;});
 document.addEventListener('change',async e=>{try{if(e.target.name==='config_profile'){$('[name=config_manual_models]').value='';await configModels();}if(['task_id','task_ids','gold_id'].includes(e.target.name)){updatePreviewTasks();queryEstimate();}if(e.target.name==='preview_task')updatePreviewCategories();}catch(error){$('#form-error').textContent=error.message;}});
+
+function configurationProblems(query,tasks,mapping){
+ const errors=[];
+ for(const task of tasks){
+  const composite=task.spec.composite;
+  if(query.task_execution==='combined'&&!composite)errors.push('Combined task execution requires a composite task. Choose a composite or independent execution.');
+  if(composite&&query.task_execution==='combined'&&query.strategy==='binary')errors.push('Combined task execution does not support binary category strategy. Choose full-codebook classification or independent task execution.');
+  const members=composite?composite.members:[{key:taskTitle(task.spec),task:task.spec}];
+  for(const member of members){
+   const book=member.task?.codebook;
+   if(query.strategy==='binary'&&book?.task.classification_mode==='single_label')errors.push('Member “'+member.key+'” is single-label. Binary strategy requires multi-label tasks; choose full-codebook classification.');
+   if(query.default_label&&!book?.task.categories.some(c=>c.id===query.default_label))errors.push('Fallback category “'+query.default_label+'” is missing from “'+member.key+'”. Choose an ID present in every member or clear the fallback.');
+   if(composite&&!mapping.member_mappings?.[member.key]?.text_column)errors.push('Map a target text column for member “'+member.key+'”.');
+   const binding=mapping.member_mappings?.[member.key];if(binding?.context_column&&binding.context_column===binding.text_column)errors.push('Member “'+member.key+'”: context must use a different column from target text.');
+  }
+  if(!composite&&query.use_context&&!mapping.context_column)errors.push('Map a context column before enabling document context.');
+ }
+ if(edit.kind==='evaluation'){
+  const gold=state.goldSets?.find(g=>g.id===$('[name=gold_id]')?.value),task=tasks[0];
+  if(gold&&task){
+   const goldKeys=Object.keys(gold.spec.members||{}).sort(),taskKeys=(task.spec.composite?.members||[]).map(m=>m.key).sort();
+   if(JSON.stringify(goldKeys)!==JSON.stringify(taskKeys))errors.push('Select a gold registration with exactly the same member keys as the selected composite task.');
+   if(!taskKeys.length&&gold.spec.mode&&task.spec.codebook?.task.classification_mode&&gold.spec.mode!==(task.spec.codebook.task.classification_mode==='single_label'?'single':'multi'))errors.push('Gold registration and task must use the same label mode.');
+   for(const member of task.spec.composite?.members||[])if(gold.spec.members?.[member.key]&&gold.spec.members[member.key].mode!==(member.task.codebook.task.classification_mode==='single_label'?'single':'multi'))errors.push('Member “'+member.key+'”: gold registration and codebook must use the same label mode.');
+  }
+ }
+ return [...new Set(errors)];
+}
+function validateExperimentSelections(){
+ if(!$('#editor')?.open||!['evaluation','prediction','job'].includes(edit?.kind))return;
+ let box=$('#configuration-validation');if(!box){$('#query-estimate').insertAdjacentHTML('beforebegin','<div id="configuration-validation" role="alert" class="error"></div>');box=$('#configuration-validation');}
+ let errors=[];
+ try{
+  const tasks=selectedExperimentTasks(),mapping=experimentMapping(),values=configurationValues();
+  const base=Object.fromEntries(Object.entries(values).map(([k,v])=>[k,v[0]]));
+  for(const task_execution of values.task_execution)for(const strategy of values.strategy)for(const use_context of values.use_context)errors.push(...configurationProblems({...base,task_execution,strategy,use_context},tasks,mapping));
+  experimentVariants.forEach((variant,i)=>{
+   const problems=configurationProblems(variant.query,tasks,mapping);errors.push(...problems.map(message=>'Configuration '+(i+1)+': '+message));
+   const row=$('#configurations-table tbody')?.children[i];if(row){row.querySelector('.configuration-error')?.remove();if(problems.length)row.insertAdjacentHTML('beforeend','<td class="configuration-error error">'+problems.map(esc).join('<br>')+'</td>');}
+  });
+ }catch(error){errors.push(error.message);}
+ box.textContent=[...new Set(errors)].join(' ');
+ $('#editor-form button[type=submit]').disabled=errors.length>0||!experimentVariants.length;
+}
+document.addEventListener('change',e=>{
+ if(['task_id','task_ids'].includes(e.target.name)){renderMemberMappings();queryEstimate();}
+ if(e.target.name==='preview_variant')updatePreviewCategories();
+ if(e.target.name?.startsWith('config_')||e.target.name?.startsWith('member_')||['task_id','task_ids','dataset_id','gold_id','context_column','text_column'].includes(e.target.name))validateExperimentSelections();
+});
+document.addEventListener('input',e=>{if(e.target.name?.startsWith('config_'))validateExperimentSelections();});
 
 let requestLogOffset=0;
 document.addEventListener('click',async e=>{const el=e.target.closest('[data-action]');if(!el||!['request-log','request-next'].includes(el.dataset.action))return;try{

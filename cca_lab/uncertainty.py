@@ -117,6 +117,10 @@ def agreement_rows(runs,after=0,limit=None):
         duplicates=len(eligible)-len(distinct); cancelled=len(members)-len(eligible)
         eligible=list(distinct.values())
         first=members[0]; s=first['snapshot']; cursor=after; emitted=0
+        if 'composite' in s['task']:
+            from .composite_reports import agreement_rows as composite_agreement
+            yield from composite_agreement(key,first,eligible,duplicates,cancelled,after,limit)
+            continue
         while limit is None or emitted<limit:
             size=min(100,limit-emitted) if limit else 100
             with connect() as db:
@@ -180,10 +184,13 @@ def confidence_chart(report,scope,kind,format='svg',category=None):
 
 
 @router.get('/evaluations/{id}/confidence-chart')
-def chart(id:str,scope:str='common',kind:str='reliability',format:str='svg',category:str|None=None):
+def chart(id:str,scope:str='common',kind:str='reliability',format:str='svg',category:str|None=None,member:str|None=None):
     from .eval_api import ready_report
     if scope not in ('common','valid') or kind not in ('reliability','risk') or format not in ('svg','png'):raise HTTPException(422,'Invalid chart options')
-    return Response(confidence_chart(ready_report(id),scope,kind,format,category),media_type='image/svg+xml' if format=='svg' else 'image/png')
+    from .composite_reports import select_report
+    try:report=select_report(ready_report(id),member)
+    except ValueError as exc:raise HTTPException(422,str(exc)) from exc
+    return Response(confidence_chart(report,scope,kind,format,category),media_type='image/svg+xml' if format=='svg' else 'image/png')
 
 
 def binary_confidence(job_id,gold,selected):

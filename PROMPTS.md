@@ -1,6 +1,8 @@
 # Prompt compilation
 
-New experiments use experiment-v3. The order of enabled output fields remains
+Ordinary tasks use experiment-v3. Composite tasks use composite-v1 to coordinate
+named member codebooks and inputs, with independent or combined execution; see
+[COMPOSITES.md](COMPOSITES.md). The order of enabled member output fields remains
 evidence → candidate_interpretations → rationale → labels → self_reported_confidence.
 
 ## Prompt structure
@@ -52,6 +54,12 @@ POST /api/tasks/preview-request accepts {task, query?, provider?, text?} and ret
 
 ## Protocol provenance
 
-Only experiment-v3 is accepted. No earlier compiler or snapshot translation is included. Snapshots and request records preserve provenance; the protocol is not a UI option. Binary requests expose one category definition and ask for either [category_id] or []; batches use stable sample IDs. Evidence and candidate supporting quotes must match the target text, never context or another sample. See EXPERIMENTS.md.
+New ordinary snapshots use experiment-v3 and composite snapshots use composite-v1.
+No earlier compiler or snapshot translation is included. Snapshots and request
+records preserve provenance; the protocol is not a UI option. Binary requests
+expose one category definition and ask for either [category_id] or []; batches use
+stable sample IDs. Evidence and candidate supporting quotes must match the
+respective target text, never context or another sample. See EXPERIMENTS.md and
+COMPOSITES.md.
 
 Prompt formatting is tested for implementation correctness; no empirical accuracy or calibration gain is claimed.

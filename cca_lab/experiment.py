@@ -5,7 +5,7 @@ import re
 import time
 import httpx
 from .db import dumps
-from .models import Task, Query, Profile
+from .models import Task, Query, Profile, CompositeTask
 from .jobs import resolved_task
 from .llm import system_prompt, request_body, output_schema, selected_examples, parse_result, mock_response, headers
 
@@ -25,6 +25,9 @@ def instrument(task, query, category=''):
 
 
 def prepare_item(row_no, data, snapshot):
+    if 'composite' in snapshot['task']:
+        from .composite import prepare
+        return prepare(row_no, data, snapshot)
     q = Query(**snapshot['query'])
     text = data.get(snapshot['text_column'])
     if not isinstance(text,str) or not text.strip(): raise ValueError('Empty text')
@@ -48,7 +51,10 @@ def prepare_item(row_no, data, snapshot):
 def batches(items, query):
     current=[]; size=0
     for item in items:
-        length=len(dumps(item))
+        if 'inputs' in item:
+            from .composite import input_size
+            length=input_size(item,query)
+        else:length=len(dumps(item))
         if current and (len(current)>=query.batch_size or size+length>query.max_batch_chars):
             yield current;current=[];size=0
         current.append(item);size+=length
@@ -56,6 +62,11 @@ def batches(items, query):
 
 
 def compile_request(task, query, profile, items, category=''):
+    from .composite import validate_configuration
+    validate_configuration(task, query)
+    if isinstance(task, CompositeTask):
+        from .composite import compile_composite
+        return compile_composite(task, query, profile, items, category)
     if query.strategy=='binary' and not category: raise ValueError('Select a binary category')
     if query.strategy=='joint' and category: raise ValueError('Joint strategy cannot select a binary category')
     if not items or len(items)>query.batch_size: raise ValueError('Invalid batch size')
@@ -113,7 +124,12 @@ def perform(profile, query, task, items, path, body, client):
     started=time.monotonic();out={'content':None,'thinking':None,'error':None,'prompt_tokens':0,'completion_tokens':0,'seconds':0,'finish_reason':None,'output_limit_reached':False,'max_tokens':query.max_tokens}
     try:
         if profile.provider=='mock':
-            out['content']=dumps({'results':[{'id':i['id'],**mock_response(task,i['text'],[task.categories[0].id],'Demo: first category; no semantic classification.',.5)} for i in items]})
+            if isinstance(task, CompositeTask):
+                out['content']=dumps({'results':[{'id':i['id'],'tasks':{
+                    m.key:mock_response(resolved_task(m.task,query),i['inputs'][m.key],[m.task.categories[0].id],
+                        'Demo: first category; no semantic classification.',.5) for m in task.composite.members}} for i in items]})
+            else:
+                out['content']=dumps({'results':[{'id':i['id'],**mock_response(task,i['text'],[task.categories[0].id],'Demo: first category; no semantic classification.',.5)} for i in items]})
         else:
             response=client.post(profile.base_url+path,json=body,headers=headers(profile),timeout=profile.timeout);response.raise_for_status();data=response.json()
             if profile.provider=='ollama':
@@ -150,7 +166,12 @@ def perform(profile, query, task, items, path, body, client):
                 if key in duplicates:raise ValueError('Duplicate result id')
                 if key not in seen:raise ValueError('Missing result id')
                 obj={k:v for k,v in seen[key].items() if k!='id'}
-                results[key]={'status':'ok',**parse_result(dumps(obj),task,item['text'])}
+                if isinstance(task, CompositeTask):
+                    from .composite import parse_composite
+                    parsed_item = parse_composite(obj, task, query, item)
+                else:
+                    parsed_item = parse_result(dumps(obj),task,item['text'])
+                results[key]={'status':'ok',**parsed_item}
             except (ValueError,TypeError) as exc:results[key]={'status':'pending','error':str(exc)}
         out['results']=results
     except httpx.HTTPStatusError as exc:

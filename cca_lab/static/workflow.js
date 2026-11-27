@@ -19,7 +19,7 @@ function renderWorkflowContext(){
 }
 function renderResults(){
  const terminal=['completed','completed_with_errors','cancelled'];
- const evaluations=(state.evaluations||[]).filter(e=>e.report_ready).map(e=>({...e,kind:'evaluation',caption:e.task_snapshot.task.codebook.title,action:'evaluation-detail'}));
+ const evaluations=(state.evaluations||[]).filter(e=>e.report_ready).map(e=>({...e,kind:'evaluation',caption:taskTitle(e.task_snapshot.task),action:'evaluation-detail'}));
  const predictions=(state.predictions||[]).filter(p=>p.artifact_status==='ready').map(p=>({...p,kind:'prediction',caption:`${p.runs.length} task / seed runs`,action:'prediction-detail'}));
  const jobs=state.jobs.filter(j=>!j.evaluation_id&&!j.prediction_id&&terminal.includes(j.status)).map(j=>({...j,kind:'job',caption:j.task_name,action:'job-detail'}));
  const all=[...evaluations,...predictions,...jobs].sort((a,b)=>b.created-a.created),rows=all.filter(r=>resultKind==='all'||r.kind===resultKind);
@@ -30,6 +30,7 @@ async function reviseEvaluatedTask(id){
  const e=await api('/evaluations/'+id),s=e.task_snapshot,current=state.tasks.find(t=>t.id===s.task_id);
  closeWorkflowDetail();location.hash='tasks';
  if(current&&current.revision===s.task_revision)taskEditor(current.id);
+ else if(s.task.composite)compositeEditor(null,{composite:{...structuredClone(s.task.composite),title:s.task.composite.title+' (revised copy)'}});
  else taskEditor(null,{...s.task,codebook:{...s.task.codebook,id:newCodebookId(),title:s.task.codebook.title+' (revised copy)'}});
  $('#editor-body').insertAdjacentHTML('afterbegin',`<div class="notice">Revising the coding instrument from evaluated revision ${s.task_revision}. ${current?.revision===s.task_revision?'Saving creates a new library revision.':'Saving creates a separate task from the evaluated snapshot.'} Existing evaluation snapshots and results remain unchanged.</div>`);
 }

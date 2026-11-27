@@ -5,14 +5,14 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 import httpx
 from .db import connect,dumps,uid
-from .models import Task,Query,Profile
+from .models import Task,Query,Profile,CompositeTask,load_task
 from .experiment import prepare_item,batches,compile_request,perform
 
 
 log=logging.getLogger("cca_lab.executor")
 
 def request_once(job, snapshot, category, items, client):
-    q=Query(**snapshot['query']);task=Task(**snapshot['task']);profile=Profile(**snapshot['profile'])
+    q=Query(**snapshot['query']);task=load_task(snapshot['task']);profile=Profile(**snapshot['profile'])
     # Per-component retry budgets survive pauses/restarts and stay local to this batch.
     with connect() as db:
         budgets=[]
@@ -23,19 +23,23 @@ def request_once(job, snapshot, category, items, client):
             budgets.append(previous.get('retry_max_tokens',q.max_tokens))
     q=q.model_copy(update={'max_tokens':max([q.max_tokens,*budgets])})
     path,body,target=compile_request(task,q,profile,items,category)
+    wire_items=items
+    if isinstance(task,CompositeTask) and q.task_execution=='independent':
+        from .composite import member_items
+        wire_items=member_items(items,json.loads(category)[0],q)
     rid=uid()
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
         if db.execute('SELECT status FROM jobs WHERE id=?',(job['id'],)).fetchone()[0]!='running':return
         # Reservation is durable before sending; a crash consumes this attempt.
         db.execute('INSERT INTO llm_requests(id,job_id,category,batch_start,inputs,request_json,status,created) VALUES(?,?,?,?,?,?,?,?)',
-                   (rid,job['id'],category,int(items[0]['id']),dumps(items),dumps(body),'running',time.time()))
+                   (rid,job['id'],category,int(items[0]['id']),dumps(wire_items),dumps(body),'running',time.time()))
         for item in items:
             row=db.execute('SELECT attempts,request_ids FROM components WHERE job_id=? AND row_no=? AND category=?',(job['id'],int(item['id']),category)).fetchone()
             db.execute('UPDATE components SET attempts=attempts+1,request_ids=? WHERE job_id=? AND row_no=? AND category=?',(dumps(json.loads(row['request_ids'])+[rid]),job['id'],int(item['id']),category))
         db.execute('UPDATE jobs SET requests=requests+1 WHERE id=?',(job['id'],))
     log.debug('llm_request_started job_id=%s request_id=%s strategy=%s samples=%s',job['id'],rid,q.strategy,len(items))
-    out=perform(profile,q,target,items,path,body,client)
+    out=perform(profile,q,target,wire_items,path,body,client)
     log.debug('llm_request_completed job_id=%s request_id=%s valid=%s samples=%s seconds=%s',job['id'],rid,sum(r['status']=='ok' for r in out['results'].values()),len(items),out['seconds'])
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -62,6 +66,9 @@ def component_details(db,job_id,row_no):
 
 
 def aggregate(db, job, snapshot, row_no, categories):
+    if 'composite' in snapshot['task']:
+        from .composite import aggregate as aggregate_composite
+        return aggregate_composite(db,job,snapshot,row_no,categories)
     rows={r['category']:r for r in db.execute('SELECT * FROM components WHERE job_id=? AND row_no=?',(job['id'],row_no))}
     if len(rows)!=len(categories) or any(r['status']=='pending' for r in rows.values()):return None
     q=Query(**snapshot['query']);parts=[json.loads(rows[c]['result'] or '{}') for c in categories]
@@ -94,9 +101,12 @@ def aggregate(db, job, snapshot, row_no, categories):
 
 def run_window(job, stopping, save_result):
     snapshot=json.loads(job['snapshot'])
-    if snapshot['prompt_protocol']!='experiment-v3':raise ValueError('Unsupported prompt protocol')
-    q=Query(**snapshot['query']);task=Task(**snapshot['task'])
-    categories=[c.id for c in task.categories] if q.strategy=='binary' else ['']
+    if snapshot['prompt_protocol'] not in ('experiment-v3','composite-v1'):raise ValueError('Unsupported prompt protocol')
+    q=Query(**snapshot['query']);task=load_task(snapshot['task'])
+    if isinstance(task,CompositeTask):
+        from .composite import decision_keys
+        categories=decision_keys(task,q)
+    else:categories=[c.id for c in task.categories] if q.strategy=='binary' else ['']
     with connect() as db:
         rows=db.execute('SELECT row_no,data FROM records WHERE dataset_id=? AND row_no>? ORDER BY row_no LIMIT ?', (job['dataset_id'],job['cursor'],q.batch_size*q.concurrency)).fetchall()
         if not rows:

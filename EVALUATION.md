@@ -4,6 +4,11 @@ Evaluations support repeated seeds, grouped mean/SD tables, error-bar charts and
 
 ## Workflow
 
+Composite tasks have per-member target/gold mappings and independent/combined
+execution variants. Their reports offer overall all-task exact match and original
+metrics for each member. See [COMPOSITES.md](COMPOSITES.md) for setup, dependency
+instructions, scoring, and the optional `member=KEY` report/chart parameter.
+
 1. Open **Gold datasets → Upload CSV** and wait for import.
 2. Choose **Map columns**. Map document ID, text, gold label and optional context; defaults are `doc_id`, `text`, `gold_label`.
 3. Select single-label or multi-label mode. Multi-label cells split on a literal separator, default `|`. Empty label sets require explicit permission. Document IDs must be unique and nonempty after trimming, and texts nonempty. Labels are case-sensitive; empty components and duplicates are invalid.

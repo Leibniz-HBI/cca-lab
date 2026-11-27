@@ -18,7 +18,7 @@ from starlette.background import BackgroundTask
 
 from .db import connect, dumps, init, root, uid
 from .llm import available_models, messages
-from .models import Task, Profile, NewJob, Query
+from .models import Task, Profile, NewJob, Query, CompositeTask, MemberMapping, load_task
 from .jobs import enqueue, snapshot_for
 
 
@@ -87,9 +87,12 @@ def tasks():
 
 
 @app.post("/api/tasks", status_code=201)
-def create_task(task: Task):
+def create_task(task: Task | CompositeTask):
     id = uid()
     with connect() as db:
+        from .composite import resolve_definition
+        try:task=resolve_definition(db,task)
+        except ValueError as exc:raise HTTPException(422,str(exc)) from exc
         db.execute("INSERT INTO tasks VALUES(?,?,?,?)", (id, 1, task.model_dump_json(), time.time()))
     return {"id": id}
 
@@ -127,15 +130,20 @@ def export_cca(id: str):
     from .cca import to_codebook
     from fastapi.responses import Response
     with connect() as db:row=get(db,'tasks',id)
+    if 'composite' in json.loads(row['spec']):
+        raise HTTPException(422,'A composite contains several CCA codebooks. Export its CCA-Lab task JSON or the individual member codebooks.')
     try:doc=to_codebook(Task.model_validate_json(row['spec']))
     except ValueError as exc:raise HTTPException(422,str(exc)) from exc
     return Response(json.dumps(doc,ensure_ascii=False,indent=2,allow_nan=False),media_type='application/json',headers={'Content-Disposition':f'attachment; filename="codebook-{id}.cca.json"'})
 
 
 @app.put("/api/tasks/{id}")
-def edit_task(id: str, task: Task, revision: int):
+def edit_task(id: str, task: Task | CompositeTask, revision: int):
     with connect() as db:
         get(db, "tasks", id)
+        from .composite import resolve_definition
+        try:task=resolve_definition(db,task)
+        except ValueError as exc:raise HTTPException(422,str(exc)) from exc
         count = db.execute("UPDATE tasks SET spec=?,revision=revision+1,updated=? WHERE id=? AND revision=?", (
             task.model_dump_json(), time.time(), id, revision)).rowcount
         if not count:
@@ -160,7 +168,7 @@ from pydantic import BaseModel, Field
 
 
 class PreviewRequest(BaseModel):
-    task: Task
+    task: Task | CompositeTask
     query: Query = Field(default_factory=lambda: Query(model="preview"))
     provider: Literal["openai", "ollama"] = "openai"
     text: str = "The text to classify goes here."
@@ -172,13 +180,23 @@ class PreviewRequest(BaseModel):
 @app.post("/api/tasks/preview-request")
 def preview_request(spec: PreviewRequest):
     from .jobs import resolved_task
-    task = resolved_task(spec.task, spec.query)
+    task = spec.task
+    if isinstance(task,CompositeTask):
+        from .composite import resolve_definition,decision_keys
+        with connect() as db:
+            try:task=resolve_definition(db,task)
+            except ValueError as exc:raise HTTPException(422,str(exc)) from exc
+        samples=spec.samples or [{'id':'1','inputs':{m.key:'Example target text for '+m.key for m in task.composite.members}}]
+        category=spec.category or (decision_keys(task,spec.query)[0] if spec.query.task_execution=='independent' else '')
+    else:
+        task=resolved_task(task,spec.query)
+        samples=spec.samples or [{"id":"1",**({"context":spec.context} if spec.query.use_context else {}),"text":spec.text}]
+        category=spec.category
     profile = Profile(name="Preview", provider=spec.provider)
     from .experiment import compile_request
-    samples=spec.samples or [{"id":"1",**({"context":spec.context} if spec.query.use_context else {}),"text":spec.text}]
-    try:path,body,_=compile_request(task,spec.query,profile,samples,spec.category)
+    try:path,body,_=compile_request(task,spec.query,profile,samples,category)
     except ValueError as exc:raise HTTPException(422,str(exc)) from exc
-    return {"prompt_protocol": spec.query.prompt_protocol, "path": path, "request": body,
+    return {"prompt_protocol": 'composite-v1' if isinstance(task,CompositeTask) else 'experiment-v3', "path": path, "request": body,
             "note": "Illustrative request using the selected preview settings; no model is called."}
 
 
@@ -268,12 +286,10 @@ def create_job(job: NewJob):
         dataset = get(db, "datasets", job.dataset_id)
         if dataset["status"] != "ready" or dataset["total"] == 0:
             raise HTTPException(409, "Dataset must be fully imported and nonempty")
-        if job.text_column not in json.loads(dataset["columns_json"]):
-            raise HTTPException(422, "Unknown text column")
         try:
-            from .jobs import validate_mapping
-            validate_mapping(dataset,job.text_column,job.context_column)
-            snapshot = snapshot_for(task, profile, job.query, job.text_column, job.context_column)
+            from .jobs import validate_job_mapping
+            validate_job_mapping(dataset,load_task(task['spec']),job.text_column,job.context_column,job.member_mappings)
+            snapshot = snapshot_for(task, profile, job.query, job.text_column, job.context_column,job.member_mappings)
         except ValueError as exc:
             raise HTTPException(422,str(exc)) from exc
         id = enqueue(db, job.name, dataset, snapshot)
@@ -286,7 +302,7 @@ def job_row(row, detail=False):
     result["evaluation_id"] = snapshot.get("evaluation_id")
     result["prediction_id"] = snapshot.get("prediction_id")
     result["model"] = snapshot["query"]["model"]
-    result["task_name"] = snapshot["task"]["codebook"]["title"]
+    result["task_name"] = load_task(snapshot['task']).name
     from .jobs import request_counts
     result["query_count"]=request_counts(result["total"],snapshot)
     if detail:
@@ -373,7 +389,13 @@ def result_row(row):
     for field in ("evidence", "attempt_outputs", "alternative_interpretations", "candidate_interpretations"):
         row[field] = json.loads(row[field])
     from .executor import component_details
-    with connect() as db:row["component_results"]=component_details(db,row["job_id"],row["row_no"])
+    with connect() as db:
+        row["component_results"]=component_details(db,row["job_id"],row["row_no"])
+        snapshot=json.loads(db.execute('SELECT snapshot FROM jobs WHERE id=?',(row['job_id'],)).fetchone()[0])
+        if 'composite' in snapshot['task']:
+            from .composite import task_results
+            row['task_results']=task_results(db,row['job_id'],row['row_no'],snapshot)
+        else:row['task_results']={}
     row["source"] = json.loads(row.pop("data"))
     return row
 
@@ -397,7 +419,7 @@ def safe_cell(value):
     return value
 
 
-EXPORT_FIELDS = ["component_results", "self_reported_confidence", "alternative_interpretations", "candidate_interpretations", "fallback_used", "error_count", "row_no", "labels", "rationale", "status", "error", "raw", "attempts", "seconds", "prompt_tokens", "completion_tokens", "evidence", "thinking", "attempt_outputs"]
+EXPORT_FIELDS = ["task_results", "component_results", "self_reported_confidence", "alternative_interpretations", "candidate_interpretations", "fallback_used", "error_count", "row_no", "labels", "rationale", "status", "error", "raw", "attempts", "seconds", "prompt_tokens", "completion_tokens", "evidence", "thinking", "attempt_outputs"]
 
 
 @app.get("/api/jobs/{id}/export")
@@ -494,8 +516,9 @@ class ExperimentPreview(BaseModel):
     dataset_id: str
     profile_id: str
     query: Query
-    text_column: str
+    text_column: str = 'text'
     context_column: str | None = None
+    member_mappings: dict[str,MemberMapping] = Field(default_factory=dict)
     category: str = ''
     after: int = 0
     source_evaluation_job_id: str | None = None
@@ -504,7 +527,7 @@ class ExperimentPreview(BaseModel):
 @app.post('/api/experiments/preview')
 def experiment_preview(spec: ExperimentPreview):
     from .experiment import prepare_item,compile_request,batches
-    from .jobs import validate_mapping
+    from .jobs import validate_job_mapping
     with connect() as db:
         dataset=get(db,'datasets',spec.dataset_id)
         if spec.source_evaluation_job_id:
@@ -515,15 +538,20 @@ def experiment_preview(spec: ExperimentPreview):
         else:
             task=get(db,'tasks',spec.task_id);profile=get(db,'profiles',spec.profile_id)
         try:
-            validate_mapping(dataset,spec.text_column,spec.context_column)
-            snapshot=snapshot_for(task,profile,spec.query,spec.text_column,spec.context_column)
+            validate_job_mapping(dataset,load_task(task['spec']),spec.text_column,spec.context_column,spec.member_mappings)
+            snapshot=snapshot_for(task,profile,spec.query,spec.text_column,spec.context_column,spec.member_mappings)
             rows=db.execute('SELECT row_no,data FROM records WHERE dataset_id=? AND row_no>? ORDER BY row_no LIMIT ?', (spec.dataset_id,max(0,spec.after),spec.query.batch_size)).fetchall()
             items=[prepare_item(r['row_no'],json.loads(r['data']),snapshot) for r in rows]
             if not items:raise ValueError('No sample rows available')
             items=next(batches(items,spec.query))
-            path,body,_=compile_request(Task(**snapshot['task']),spec.query,Profile.model_validate_json(profile['spec']),items,spec.category)
+            preview_task=load_task(snapshot['task'])
+            category=spec.category
+            if isinstance(preview_task,CompositeTask) and spec.query.task_execution=='independent' and not category:
+                from .composite import decision_keys
+                category=decision_keys(preview_task,spec.query)[0]
+            path,body,_=compile_request(preview_task,spec.query,Profile.model_validate_json(profile['spec']),items,category)
         except ValueError as exc:raise HTTPException(422,str(exc)) from exc
-    return {'prompt_protocol':'experiment-v3','path':path,'request':body,'note':'Exact request structure using selected dataset rows. No LLM request is sent.'}
+    return {'prompt_protocol':snapshot['prompt_protocol'],'path':path,'request':body,'note':'Exact request structure using selected dataset rows. No LLM request is sent.'}
 
 
 @app.get('/api/jobs/{id}/requests.jsonl')
