@@ -11,14 +11,32 @@ instructions, scoring, and the optional `member=KEY` report/chart parameter.
 
 1. Open **Gold datasets → Upload CSV** and wait for import.
 2. Choose **Map columns**. Map document ID, text, gold label and optional context; defaults are `doc_id`, `text`, `gold_label`.
-3. Select single-label or multi-label mode. Multi-label cells split on a literal separator, default `|`. Empty label sets require explicit permission. Document IDs must be unique and nonempty after trimming, and texts nonempty. Labels are case-sensitive; empty components and duplicates are invalid.
-4. Open **Evaluations → New evaluation** and select the task and registered gold dataset.
+3. Select single-label or multi-label mode. Multi-label cells split on a literal separator, default `|`. Empty gold cells for nonempty targets require explicit permission in multi-label mode. Empty target/context cells are accepted and produce warnings; task policies define empty-target outcomes. Document IDs must be unique and nonempty after trimming. Labels are case-sensitive; empty components and duplicates are invalid.
+4. Open **Evaluations → New evaluation**, select the task first, then select its gold registration. A composite can use a composite registration or map existing ordinary registrations to its members.
 5. Choose connection, models, parameter values and Off/On/Compare both switches. **Generate configurations** creates the Cartesian product; review each configuration. Repeat with other connections if needed.
 6. Choose seeds, joint/binary strategy, batch size, context, output fields and execution settings in the same configuration builder. Inspect the query estimate and actual-data prompt preview. See EXPERIMENTS.md.
 7. Start the evaluation. Each configuration becomes a persistent job; variants sharing a server run sequentially with their configured request concurrency; different servers can run simultaneously.
 8. Choose **Compare** to inspect quality, runtime, class metrics, confusion matrices, predictions and downloads. Pause/resume/cancel applies to eligible child runs. Each child also has an individual result view.
 
 Gold/task modes and label cardinalities are validated before any jobs are created. Single-label tasks require exactly one category ID. Multi-label tasks accept an empty set when no category applies; enable empty cells in the gold registration to use blank gold assignments. Gold labels are not added to prompts. Keep manually authored few-shot examples separate from evaluation examples to avoid leakage.
+
+A prompt preview checks how inputs and codebooks are compiled; it does not
+establish that gold annotations match the selected codebooks. A `Gold-Row` error
+is raised before model execution. The error identifies unknown versus duplicate
+IDs, the document ID, gold column, raw cell, separator, expected category IDs and
+pinned task revision. Use category IDs, not display names. For example, `R11|R21`
+requires separator `|`; the literal string `[]` is not a blank CSV cell and is not
+automatically interpreted as an empty label array. Changing a separator requires
+saving the gold registration again so its stored labels are reparsed.
+
+For unavailable targets, set the ordinary task's empty-target policy to **Not
+applicable** to exclude them from scoring. In a composite, select **Use latest
+revision** for that member and save the composite after editing the ordinary
+task. Merely changing its library definition does not update a pinned member.
+For an empty target, blank gold records no labels, and `NA`/`N/A` records unavailable
+gold outside the category vocabulary. A local N/A task outcome skips category
+validation/scoring for that unavailable target. Independent execution previews
+one member; choose **Combined** to request all available members in one prompt.
 
 Gold registrations preserve normalized labels and column mappings. Use Edit to change the name, source dataset, column mappings, label mode, separator or empty-cell policy. Unused registrations update in place; registrations referenced by evaluations are saved as new revisions, leaving existing evaluations and their gold data unchanged. Invalid edits roll back atomically. Default maximum: 50,000 gold rows (`CCA_LAB_MAX_EVAL_ROWS`) and 50 base configurations and 500 expanded runs per evaluation. Metric computation retains gold/prediction labels in memory, so increasing these limits increases memory requirements.
 
@@ -31,7 +49,7 @@ Two scoring scopes are available:
 | Common valid documents (default) | Identical intersection of assigned predictions from completed, non-cancelled runs |
 | Valid documents per variant | Each variant's own assigned subset (including fallbacks), which may differ in difficulty |
 
-Coverage always uses all gold documents: valid predictions / total gold documents. Accuracy (all) scores fallback labels as assigned output; unassigned or unprocessed records count as incorrect. Failed multi-label predictions are not treated as empty label sets.
+Coverage uses applicable gold documents: N/A targets are excluded from its denominator. Overall composite scoring uses applicable members and excludes items with no applicable members. Accuracy (all) scores fallback labels as assigned output; unassigned or unprocessed applicable records count as incorrect. Failed multi-label predictions are not treated as empty label sets.
 
 | Metric | Single-label | Multi-label |
 |---|---|---|

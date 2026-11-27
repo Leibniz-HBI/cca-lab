@@ -1,5 +1,6 @@
 import os
 import re
+import json
 from typing import Literal, Annotated
 from urllib.parse import urlsplit
 
@@ -94,12 +95,26 @@ class Task(StrictModel):
     def default_label(self): return self._execution.default_label
 
 
+def label_summary(labels, limit=12):
+    """Bounded, escaped identifiers for actionable validation messages."""
+    values=[value if len(value)<=120 else value[:117]+'...' for value in labels[:limit]]
+    return json.dumps(values,ensure_ascii=True)+(f' (+{len(labels)-limit} more)' if len(labels)>limit else '')
+
+
 def validate_labels(labels, task, allow_empty=False):
     if not isinstance(labels, list) or any(not isinstance(x, str) for x in labels):
         raise ValueError("labels must be a list of strings")
     allowed = {c.id for c in task.categories}
-    if any(x not in allowed for x in labels) or len(labels) != len(set(labels)):
-        raise ValueError("Unknown or duplicate labels")
+    unknown=list(dict.fromkeys(x for x in labels if x not in allowed))
+    seen,duplicates=set(),[]
+    for value in labels:
+        if value in seen and value not in duplicates:duplicates.append(value)
+        seen.add(value)
+    if unknown or duplicates:
+        details=[]
+        if unknown:details.append('unknown category IDs '+label_summary(unknown))
+        if duplicates:details.append('duplicate category IDs '+label_summary(duplicates))
+        raise ValueError('Unknown or duplicate labels: '+'; '.join(details)+'.')
     if task.mode == "single" and len(labels) != 1 and not (allow_empty and not labels):
         raise ValueError("Single-label tasks require exactly one label")
 
@@ -270,12 +285,15 @@ class Variant(RepeatedRuns):
 
 class NewEvaluation(RepeatedRuns):
     name: str = Field(min_length=1, max_length=200)
-    gold_id: str
+    gold_id: str | None = Field(default=None, min_length=1)
+    member_gold_ids: dict[str, str] = Field(default_factory=dict, max_length=50)
     task_id: str
     variants: list[Variant] = Field(min_length=1, max_length=50)
 
     @model_validator(mode="after")
     def unique_names(self):
+        if bool(self.gold_id) == bool(self.member_gold_ids):
+            raise ValueError('Choose one gold registration or map a gold registration to every composite member; do not supply both.')
         if len({v.name for v in self.variants}) != len(self.variants):
             raise ValueError("Variant names must be unique")
         if sum(len(v.seeds or self.seeds or [v.query.seed]) for v in self.variants) > 500:

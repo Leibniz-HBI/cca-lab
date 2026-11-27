@@ -1,0 +1,37 @@
+const fs=require('fs'),vm=require('vm'),assert=require('node:assert/strict');
+const elements={};
+const ctx=vm.createContext({document:{addEventListener(){}},$:(s)=>elements[s],state:{},edit:{kind:'evaluation'},assert});
+vm.runInContext(fs.readFileSync('cca_lab/static/configurations.js','utf8'),ctx);
+elements['#evaluation-gold-selection']={};elements['[name=task_id]']={value:'composite'};
+elements['[name=evaluation_gold_source]']={value:'members'};
+vm.runInContext(`
+const child={codebook:{title:'Any codebook',task:{classification_mode:'multi_label',categories:[{id:'A'}]}}};
+const task={id:'composite',spec:{composite:{members:['first','second','last'].map(key=>({key,task:child}))}}};
+state.tasks=[task];
+state.goldSets=['first','second','last'].map((key,i)=>({id:key,total:3,spec:{name:key,dataset_id:'same-csv',doc_id_column:'item_id',text_column:key+'_text',gold_column:key+'_gold',context_column:null,mode:'multi',separator:i===1?';':'|',allow_empty:true}}));
+`,ctx);
+for(const key of ['first','second','last'])elements['[name=eval_gold_'+key+']']={value:''};
+vm.runInContext(`assert.throws(evaluationGoldSelection,/Select a gold registration for members.*first.*second.*last/);`,ctx);
+for(const key of ['first','second','last'])elements['[name=eval_gold_'+key+']'].value=key;
+vm.runInContext(`
+assert.equal(evaluationGoldSelection().member_gold_ids.second,'second');
+assert.equal(evaluationGoldSelection().spec.members.second.separator,';');
+assert.equal(experimentMapping().member_mappings.last.text_column,'last_text');
+assert.equal(experimentMapping().dataset_id,'same-csv');
+state.goldSets[1].spec.dataset_id='other-csv';
+assert.throws(evaluationGoldSelection,/same imported CSV/);
+assert.match(configurationProblems({strategy:'joint',task_execution:'combined'},[task],{member_mappings:{first:{text_column:'first'},second:{text_column:'second'},last:{text_column:'last'}}}).join(' '),/same imported CSV/);
+state.goldSets[1].spec.dataset_id='same-csv';state.goldSets[1].spec.doc_id_column='different_id';
+assert.throws(evaluationGoldSelection,/same document-ID column/);
+state.goldSets[1].spec.doc_id_column='item_id';state.goldSets[1].spec.mode='single';
+assert.throws(evaluationGoldSelection,/second.*same label mode/);
+state.goldSets[1].spec.mode='multi';state.goldSets[1].spec.context_column='first_gold';
+assert.throws(evaluationGoldSelection,/gold-label columns cannot be used/);
+state.goldSets[1].spec.context_column=null;
+state.goldSets.push({id:'already-composed',total:3,spec:evaluationGoldSelection().spec});
+`,ctx);
+elements['[name=evaluation_gold_source]'].value='registered';elements['[name=gold_id]']={value:'already-composed'};
+vm.runInContext(`assert.equal(evaluationGoldSelection().gold_id,'already-composed');assert.equal(experimentMapping().member_mappings.second.text_column,'second_text');`,ctx);
+elements['[name=gold_id]'].value='first';
+vm.runInContext(`assert.throws(evaluationGoldSelection,/same member keys/);`,ctx);
+console.log('PASS: per-member gold mapping, shared CSV/ID checks, label modes, leakage and existing composite registrations');

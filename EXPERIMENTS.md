@@ -10,7 +10,7 @@ Configurations include sampling, thinking, output fields, few-shot limits, task 
 
 ## Context
 
-Gold registration optionally maps a context column, distinct from document ID, text and gold. Prediction maps context directly from the selected dataset. Including context is a separate per-configuration switch; mapping alone does not include it. In each sample, context precedes the target text. Empty context cells are allowed. Context and text have separate limits and share the selected reject/truncate policy. Gold labels are never sent to the model. Evidence quotes and candidate supporting quotes are validated against target text only.
+Gold registration optionally maps a context column, distinct from document ID, text and gold. Evaluation selects the classification task first. A composite can use a complete composite gold registration or assign existing ordinary gold registrations to its named members. Per-member registrations must share one imported CSV and document-ID column; their mappings, separators, annotations and source identities are snapshotted before jobs are queued. The same mapping drives previews, independent/combined experiments and member reports. Prediction maps context directly from the selected dataset. Including context is a separate per-configuration switch; mapping alone does not include it. In each sample, context precedes the target text. Empty context cells are allowed. Context and text have separate limits and share the selected reject/truncate policy. Gold labels are never sent to the model. Evidence quotes and candidate supporting quotes are validated against target text only.
 
 ## Joint and binary classification
 

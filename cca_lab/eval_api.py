@@ -12,7 +12,7 @@ from pathlib import Path
 from .db import connect, dumps, uid
 from .evaluation import gold_labels, TERMINAL
 from .jobs import snapshot_for, enqueue
-from .models import GoldSet, NewEvaluation, Task, CompositeTask, load_task, validate_labels
+from .models import GoldSet, NewEvaluation, Task, CompositeTask, load_task, validate_labels, label_summary
 
 router = APIRouter(prefix='/api', tags=['Evaluation'])
 
@@ -65,7 +65,9 @@ def save_gold(spec: GoldSet, edit_id=None):
         if not required.issubset(json.loads(dataset['columns_json'])):
             raise HTTPException(422,'Column mapping contains unknown columns')
         existing = fetch(db, 'gold_sets', edit_id) if edit_id else None
-        used = existing and db.execute('SELECT 1 FROM evaluations WHERE gold_id=? LIMIT 1', (edit_id,)).fetchone()
+        used = existing and db.execute('''SELECT 1 FROM evaluations e WHERE e.gold_id=? OR EXISTS
+            (SELECT 1 FROM json_each(e.task_snapshot,'$.member_gold_sources') s
+             WHERE json_extract(s.value,'$.gold_id')=?) LIMIT 1''', (edit_id,edit_id)).fetchone()
         if spec.context_column and spec.context_column not in json.loads(dataset["columns_json"]):
             raise HTTPException(422,"Unknown context column")
         id = uid() if not existing or used else edit_id
@@ -108,10 +110,16 @@ def gold_preview(id: str):
 def create_evaluation(spec: NewEvaluation):
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        gold = fetch(db,'gold_sets',spec.gold_id)
-        mapping = json.loads(gold['spec'])
         task_row = fetch(db,'tasks',spec.task_id)
         task = load_task(task_row['spec'])
+        sources = {}
+        if spec.member_gold_ids:
+            from .gold_composition import compose_gold
+            try:gold,sources=compose_gold(db,task,spec.member_gold_ids,spec.name)
+            except ValueError as exc:raise HTTPException(422,str(exc)) from exc
+        else:gold = fetch(db,'gold_sets',spec.gold_id)
+        gold_id = gold['id']
+        mapping = json.loads(gold['spec'])
         composite=isinstance(task,CompositeTask)
         if composite:
             if set(mapping.get('members',{})) != {m.key for m in task.composite.members}:
@@ -124,25 +132,39 @@ def create_evaluation(spec: NewEvaluation):
         elif mapping['mode'] != task.mode:
             raise HTTPException(422,'Gold dataset and task must use the same label mode')
         # Verify every gold assignment, including empty label sets, before enqueuing any request.
-        for row in db.execute('SELECT g.row_no,g.labels,r.data FROM gold_rows g JOIN records r ON r.dataset_id=? AND r.row_no=g.row_no WHERE g.gold_id=?',(gold['dataset_id'],spec.gold_id)):
+        for row in db.execute('SELECT g.row_no,g.doc_id,g.labels,r.data FROM gold_rows g JOIN records r ON r.dataset_id=? AND r.row_no=g.row_no WHERE g.gold_id=?',(gold['dataset_id'],gold_id)):
             try:
                 data=json.loads(row['data'])
-                def check(assigned,child,column):
-                    empty=not (data.get(column) or '').strip()
+                def check(assigned,child,binding,revision):
+                    empty=not (data.get(binding['text_column']) or '').strip()
                     if empty and child.empty_text.mode=='not_applicable':return
-                    if assigned is None:raise ValueError('N/A gold for an empty target requires the task’s Not applicable policy.')
-                    validate_labels(assigned,child,allow_empty=empty)
+                    try:
+                        if assigned is None:raise ValueError('N/A gold for an empty target requires the task’s Not applicable policy.')
+                        validate_labels(assigned,child,allow_empty=empty)
+                    except ValueError as exc:
+                        raw=data.get(binding['gold_column'],'')
+                        message=(str(exc)+f" Gold column {binding['gold_column']!r}, separator {binding.get('separator','|')!r}; "
+                            f"raw cell {str(raw)[:240]!r}. Expected category IDs: "+label_summary([c.id for c in child.categories])+'. '
+                            f"Task {child.name!r}, pinned revision {revision}.")
+                        if empty:
+                            message+=f" Target column {binding['text_column']!r} is empty; its task policy is {child.empty_text.mode!r}. "
+                            message+=('To exclude unavailable posts from scoring, select Not applicable in the ordinary task, then Use latest revision for this member and save the composite. '
+                                if composite else 'To exclude unavailable data from scoring, select Not applicable in the task. ')
+                        message+='Check the gold column, separator and exact category IDs. After changing a gold mapping or separator, save the gold registration again.'
+                        raise ValueError(message) from exc
                 if composite:
                     for member in task.composite.members:
-                        try:check(json.loads(row['labels'])[member.key],member.task,mapping['members'][member.key]['text_column'])
+                        try:check(json.loads(row['labels'])[member.key],member.task,mapping['members'][member.key],member.task_revision)
                         except ValueError as exc:raise ValueError(f"Member '{member.key}': {exc}") from exc
-                else:check(json.loads(row['labels']),task,mapping['text_column'])
+                else:check(json.loads(row['labels']),task,mapping,task_row['revision'])
             except ValueError as exc:
-                raise HTTPException(422,f"Gold-Row {row['row_no']} does not match task: {exc}") from exc
+                raise HTTPException(422,f"Gold-Row {row['row_no']} does not match task: {exc} Document ID: {str(row['doc_id'])[:120]!r}.") from exc
         dataset = fetch(db,'datasets',gold['dataset_id'])
         profiles = {v.profile_id:fetch(db,'profiles',v.profile_id) for v in spec.variants}
         id, now = uid(),time.time()
-        db.execute('INSERT INTO evaluations(id,name,gold_id,task_snapshot,created) VALUES(?,?,?,?,?)',(id,spec.name,spec.gold_id,dumps({'task':task.model_dump(),'task_id':task_row['id'],'task_revision':task_row['revision']}),now))
+        task_snapshot={'task':task.model_dump(),'task_id':task_row['id'],'task_revision':task_row['revision']}
+        if sources:task_snapshot['member_gold_sources']=sources
+        db.execute('INSERT INTO evaluations(id,name,gold_id,task_snapshot,created) VALUES(?,?,?,?,?)',(id,spec.name,gold_id,dumps(task_snapshot),now))
         jobs = []
         ordinal = 0
         for variant in spec.variants:
@@ -155,7 +177,8 @@ def create_evaluation(spec: NewEvaluation):
                 except ValueError as exc:
                     raise HTTPException(422,str(exc)) from exc
                 run_name = variant.name + (f' · seed={seed}' if len(seeds)>1 else '')
-                snapshot.update(evaluation_id=id,gold_id=spec.gold_id,variant=run_name,experiment_name=variant.name)
+                snapshot.update(evaluation_id=id,gold_id=gold_id,variant=run_name,experiment_name=variant.name)
+                if sources:snapshot['member_gold_sources']=sources
                 job_id = enqueue(db,f'{spec.name} / {run_name}',dataset,snapshot,now+ordinal*.000001)
                 db.execute('INSERT INTO evaluation_runs VALUES(?,?,?,?)',(id,job_id,run_name,ordinal))
                 jobs.append(job_id); ordinal += 1

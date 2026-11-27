@@ -15,12 +15,27 @@ CSV columns. Nested composites are not supported.
    you while the default remains unchanged. Explain which texts belong together,
    which context each task may use, and how their decisions relate. Related texts
    must be columns of the same CSV row: separate rows are independent items.
-4. Register **composite gold**: map one shared document ID and, for each member,
-   target text, gold labels, and optional additional context. Label mode follows
-   each codebook. Multi-label separators and empty-cell policies are per member.
-   Gold columns cannot be used as any member's text or context.
-5. Select the composite and matching gold registration in evaluation. Prediction
-   needs member text/context mappings but no gold labels.
+4. Register gold annotations in **Prepare data**. You can register ordinary gold
+   datasets for individual column pairs, or choose **Register composite gold** to
+   map all members together. Both use one shared CSV and document-ID column.
+5. In **Evaluate & refine**, select the **Classification task** first. For a
+   composite, **Gold mapping source** offers two paths:
+   - **Map existing gold registrations to members**: choose an ordinary gold
+     registration for every named member. Review the displayed text, annotation
+     and context columns. A combined gold registration is created atomically
+     when the evaluation starts; the original registrations are preserved.
+   - **Use a composite gold registration**: select an existing registration with
+     matching member keys and classification modes.
+
+All member registrations must use the same imported CSV and document-ID column;
+different CSV files are not joined automatically. Incompatible selections display
+an immediate error and disable Start. The server verifies row and document-ID
+alignment, label modes, category IDs and gold-column isolation before enqueuing
+any jobs. Separators and empty-gold policies are preserved per member. Gold
+columns cannot be used as any member's text or context. Source registration IDs
+and mappings are retained in evaluation and job snapshots; editing a used source
+creates a revised registration. Prediction needs member text/context mappings
+but no gold labels.
 
 Revisions embedded in a composite do not follow later library edits or deletions.
 Use **Use latest revision** to deliberately update a member before saving the
@@ -134,6 +149,12 @@ while allowing target-dataset column remapping.
 
 The server embeds the resolved codebooks and revisions. Gold registration adds
 `members: {key: {text_column, gold_column, mode, separator?, allow_empty?, context_column?}}`.
+Evaluation creation accepts either `gold_id` or
+`member_gold_ids: {key: "ORDINARY_GOLD_ID"}` for every composite member, never both.
+The latter snapshots aligned annotations into a composite registration in the
+same transaction as validation and job creation. Invalid selections leave no
+registration, evaluation or queued jobs behind. Named member keys are arbitrary;
+the same ordinary registration can be reused for several members.
 Job, prediction and experiment-preview requests add
 `member_mappings: {key: {text_column, context_column?}}`; the ordinary root text
 mapping is ignored for a composite. Queries add `task_execution` (default

@@ -64,7 +64,7 @@ function selectedExperimentTasks(){
  return state.tasks.filter(t=>ids.includes(t.id));
 }
 function experimentMapping(){
- if(edit.kind==='evaluation'){const gold=state.goldSets.find(g=>g.id===$('[name=gold_id]').value);return {dataset_id:gold.spec.dataset_id,text_column:gold.spec.text_column,context_column:gold.spec.context_column||null,member_mappings:Object.fromEntries(Object.entries(gold.spec.members||{}).map(([k,v])=>[k,{text_column:v.text_column,context_column:v.context_column||null}])),total:gold.total};}
+ if(edit.kind==='evaluation'){const gold=evaluationGoldSelection();return {dataset_id:gold.spec.dataset_id,text_column:gold.spec.text_column||'text',context_column:gold.spec.context_column||null,member_mappings:Object.fromEntries(Object.entries(gold.spec.members||{}).map(([k,v])=>[k,{text_column:v.text_column,context_column:v.context_column||null}])),total:gold.total};}
  const dataset=state.datasets.find(d=>d.id===$('[name=dataset_id]').value);
  const member_mappings=Object.fromEntries([...new Set(selectedExperimentTasks().flatMap(t=>t.spec.composite?.members.map(m=>m.key)||[]))].map(key=>[key,{text_column:$('[name=member_text_'+key+']')?.value||'',context_column:$('[name=member_context_'+key+']')?.value||null}]));
  return {dataset_id:dataset.id,text_column:$('[name=text_column]').value,context_column:$('[name=context_column]').value||null,member_mappings,total:dataset.total};
@@ -128,8 +128,67 @@ function editConfiguration(index){
 async function evaluationEditor(goldId,taskId){
  if(!state.tasks.length||!state.goldSets.length||!state.profiles.length){toast('Create a task, gold registration and model connection first.');return;}
  experimentVariants=[];editingVariant=null;promptCheckPending=false;
- openEditor('Configure evaluation',`${input('Evaluation name','name','Model comparison','text','required')}<div class="grid">${select('Gold dataset','gold_id',state.goldSets.map(g=>option(g.id,g.spec.name,goldId)).join(''))}${select('Classification task','task_id',state.tasks.map(t=>option(t.id,taskTitle(t.spec),taskId)).join(''))}</div>${configurationBuilder()}`,'evaluation');
+ const hint=state.goldSets.find(g=>g.id===goldId);
+ if(!taskId&&hint)taskId=state.tasks.find(t=>evaluationGoldProblems(t,hint.spec).length===0)?.id;
+ openEditor('Configure evaluation',`${input('Evaluation name','name','Model comparison','text','required')}${select('Classification task','task_id',state.tasks.map(t=>option(t.id,taskTitle(t.spec),taskId)).join(''))}<section id="evaluation-gold-selection" class="cca-section"></section>${configurationBuilder()}`,'evaluation');
+ edit.evaluationGoldCache={};edit.initialGoldId=goldId;renderEvaluationGold();
  $('#editor-form button[type=submit]').textContent='Start evaluation';renderConfigurations();await configModels();
+}
+function evaluationGoldProblems(task,spec){
+ const errors=[],members=task.spec.composite?.members||[],keys=members.map(m=>m.key).sort();
+ if(JSON.stringify(Object.keys(spec.members||{}).sort())!==JSON.stringify(keys))errors.push('Choose a composite gold registration with the same member keys, or map one ordinary gold registration to each member.');
+ if(!keys.length&&spec.mode!==(task.spec.codebook?.task.classification_mode==='single_label'?'single':'multi'))errors.push('Gold registration and task must use the same label mode.');
+ const goldColumns=new Set(Object.values(spec.members||{}).map(m=>m.gold_column));
+ for(const member of members){const mapped=spec.members?.[member.key];if(!mapped)continue;
+  if(mapped.mode!==(member.task.codebook.task.classification_mode==='single_label'?'single':'multi'))errors.push('Member “'+member.key+'”: gold registration and codebook must use the same label mode.');
+  if(goldColumns.has(mapped.text_column)||goldColumns.has(mapped.context_column))errors.push('Member “'+member.key+'”: gold-label columns cannot be used as text or context for any member. Choose a different gold registration.');
+ }
+ return errors;
+}
+function evaluationGoldSelection(){
+ const task=selectedExperimentTasks()[0];if(!task)throw Error('Select a classification task.');
+ if(task.spec.composite&&$('[name=evaluation_gold_source]')?.value==='members'){
+  const members=task.spec.composite.members,selected=members.map(m=>({member:m,gold:state.goldSets.find(g=>g.id===$(`[name=eval_gold_${m.key}]`)?.value)}));
+  const missing=selected.filter(s=>!s.gold).map(s=>'“'+s.member.key+'”');if(missing.length)throw Error('Select a gold registration for member'+(missing.length>1?'s ':' ')+missing.join(', ')+'.');
+  const first=selected[0].gold;
+  for(const {member,gold} of selected){
+   if(Object.keys(gold.spec.members||{}).length)throw Error('Member “'+member.key+'”: select an ordinary gold registration.');
+   if(gold.spec.dataset_id!==first.spec.dataset_id)throw Error('Member “'+member.key+'”: all gold registrations must use the same imported CSV. Related targets must be columns of the same source row.');
+   if(gold.spec.doc_id_column!==first.spec.doc_id_column)throw Error('Member “'+member.key+'”: all gold registrations must use the same document-ID column. Remap the registration.');
+   if(gold.total!==first.total)throw Error('All member gold registrations must cover the same source rows.');
+  }
+  const spec={dataset_id:first.spec.dataset_id,doc_id_column:first.spec.doc_id_column,members:Object.fromEntries(selected.map(({member,gold})=>[member.key,gold.spec]))};
+  const errors=evaluationGoldProblems(task,spec);if(errors.length)throw Error(errors.join(' '));
+  return {spec,total:first.total,member_gold_ids:Object.fromEntries(selected.map(({member,gold})=>[member.key,gold.id]))};
+ }
+ const gold=state.goldSets.find(g=>g.id===$('[name=gold_id]')?.value);
+ if(!gold)throw Error(task.spec.composite?'Choose a matching composite gold registration, or map existing registrations per member.':'Choose a gold registration matching this task’s label mode.');
+ const errors=evaluationGoldProblems(task,gold.spec);if(errors.length)throw Error(errors.join(' '));
+ return {...gold,gold_id:gold.id};
+}
+function renderEvaluationGold(){
+ const box=$('#evaluation-gold-selection');if(!box)return;
+ const task=selectedExperimentTasks()[0];if(!task)return;
+ if(edit.evaluationGoldTask){const previous=edit.evaluationGoldCache[edit.evaluationGoldTask]||{},controls=[...box.querySelectorAll('[data-eval-gold-member]')];edit.evaluationGoldCache[edit.evaluationGoldTask]={source:$('[name=evaluation_gold_source]')?.value,gold_id:$('[name=gold_id]')?.value??previous.gold_id,members:controls.length?Object.fromEntries(controls.map(el=>[el.dataset.evalGoldMember,el.value])):previous.members||{}};}
+ const saved=edit.evaluationGoldCache[task.id]||{},hint=state.goldSets.find(g=>g.id===edit.initialGoldId),composite=task.spec.composite;
+ const compatible=state.goldSets.filter(g=>evaluationGoldProblems(task,g.spec).length===0);
+ const ordinary=state.goldSets.filter(g=>!Object.keys(g.spec.members||{}).length);
+ const title=g=>g.spec.name+' · '+(state.datasets.find(d=>d.id===g.spec.dataset_id)?.name||'CSV')+(Object.keys(g.spec.members||{}).length?'':' · '+g.spec.text_column+' → '+g.spec.gold_column);
+ let source=saved.source||(compatible.length?'registered':'members');
+ const selected=saved.gold_id||(compatible.some(g=>g.id===hint?.id)?hint.id:compatible[0]?.id)||'';
+ box.innerHTML='<h3>Gold annotations</h3>'+(composite?select('Gold mapping source','evaluation_gold_source',option('members','Map existing gold registrations to members',source)+option('registered','Use a composite gold registration',source)):'')+
+ (composite&&source==='members'?'<p class="small">Assign an existing ordinary gold registration to every named member. All registrations must use the same imported CSV and document-ID column. Text, annotations, context, separators and empty-gold policies come from the selected registrations. A combined gold registration is saved when this evaluation starts.</p>'+composite.members.map(m=>{
+  const chosen=saved.members?.[m.key]??'';
+  return `<div class="cca-section"><strong>${esc(m.key)} · ${esc(taskTitle(m.task))}</strong><label>Gold registration for ${esc(m.key)}<select name="eval_gold_${esc(m.key)}" data-eval-gold-member="${esc(m.key)}" required>${option('','Choose a gold registration',chosen)+ordinary.map(g=>option(g.id,title(g),chosen)).join('')}</select></label><p class="small" data-eval-gold-description="${esc(m.key)}"></p></div>`;
+ }).join(''):select(composite?'Composite gold dataset':'Gold dataset','gold_id',(compatible.length?'':option('','No compatible gold registration'))+compatible.map(g=>option(g.id,title(g),selected)).join('')))+
+ '<p id="evaluation-gold-summary" class="small" aria-live="polite"></p>';
+ edit.evaluationGoldTask=task.id;updateEvaluationGoldSummary();
+}
+function updateEvaluationGoldSummary(){
+ const box=$('#evaluation-gold-selection');if(!box)return;
+ for(const el of box.querySelectorAll('[data-eval-gold-member]')){const gold=state.goldSets.find(g=>g.id===el.value),description=box.querySelector(`[data-eval-gold-description="${el.dataset.evalGoldMember}"]`);description.textContent=gold?`ID: ${gold.spec.doc_id_column} · Text: ${gold.spec.text_column} · Gold: ${gold.spec.gold_column} · Context: ${gold.spec.context_column||'none'} · Mode: ${gold.spec.mode} · Separator: ${gold.spec.separator} · Empty gold: ${gold.spec.allow_empty?'no labels':'not allowed for a nonempty target'}`:'';}
+ try{const gold=evaluationGoldSelection(),dataset=state.datasets.find(d=>d.id===gold.spec.dataset_id);$('#evaluation-gold-summary').textContent=`${dataset?.name||'CSV'} · ${gold.total} source rows · Document ID: ${gold.spec.doc_id_column}. One row is one item; all named targets stay aligned.`;}
+ catch(error){$('#evaluation-gold-summary').textContent=error.message;}
 }
 async function jobEditor(prediction=false,source=null){
  const ready=state.datasets.filter(d=>d.status==='ready'&&d.total);
@@ -153,7 +212,7 @@ function effectiveVariants(){
  if(errors.length)throw Error(errors.join(' '));
  const names=new Set();return experimentVariants.map((v,i)=>{let name=v.name.trim()||'Configuration '+(i+1);if(names.has(name))name+=' #'+(i+1);names.add(name);return {...v,name};});
 }
-async function submitEvaluation(f){await api('/evaluations',{method:'POST',body:JSON.stringify({name:f.get('name'),gold_id:f.get('gold_id'),task_id:f.get('task_id'),variants:effectiveVariants()})});}
+async function submitEvaluation(f){const gold=evaluationGoldSelection();await api('/evaluations',{method:'POST',body:JSON.stringify({name:f.get('name'),...(gold.member_gold_ids?{member_gold_ids:gold.member_gold_ids}:{gold_id:gold.gold_id}),task_id:f.get('task_id'),variants:effectiveVariants()})});}
 async function submitConfiguredJob(f){
  const variants=effectiveVariants(),mapping=experimentMapping();delete mapping.total;
  if(edit.kind==='job'){
@@ -210,7 +269,7 @@ document.addEventListener('click',async e=>{const el=e.target.closest('[data-act
  if(a==='config-preview')await previewConfiguration();
  }catch(error){$('#form-error').textContent=error.message;}});
 document.addEventListener('input',e=>{if(e.target.dataset.configName!==undefined)experimentVariants[Number(e.target.dataset.configName)].name=e.target.value;});
-document.addEventListener('change',async e=>{try{if(e.target.name==='config_profile'){$('[name=config_manual_models]').value='';await configModels();}if(['task_id','task_ids','gold_id'].includes(e.target.name)){updatePreviewTasks();queryEstimate();}if(e.target.name==='preview_task')updatePreviewCategories();}catch(error){$('#form-error').textContent=error.message;}});
+document.addEventListener('change',async e=>{try{if(e.target.name==='config_profile'){$('[name=config_manual_models]').value='';await configModels();}if(edit?.kind==='evaluation'){if(['task_id','evaluation_gold_source'].includes(e.target.name))renderEvaluationGold();else if(e.target.name==='gold_id'||e.target.name?.startsWith('eval_gold_'))updateEvaluationGoldSummary();}if(['task_id','task_ids','gold_id','evaluation_gold_source'].includes(e.target.name)||e.target.name?.startsWith('eval_gold_')){updatePreviewTasks();queryEstimate();}if(e.target.name==='preview_task')updatePreviewCategories();}catch(error){$('#form-error').textContent=error.message;}});
 
 function configurationProblems(query,tasks,mapping){
  const errors=[];
@@ -229,15 +288,8 @@ function configurationProblems(query,tasks,mapping){
   }
   if(!composite&&query.use_context&&!mapping.context_column)errors.push('Map a context column before enabling document context.');
  }
- if(edit.kind==='evaluation'){
-  const gold=state.goldSets?.find(g=>g.id===$('[name=gold_id]')?.value),task=tasks[0];
-  if(gold&&task){
-   const goldKeys=Object.keys(gold.spec.members||{}).sort(),taskKeys=(task.spec.composite?.members||[]).map(m=>m.key).sort();
-   if(JSON.stringify(goldKeys)!==JSON.stringify(taskKeys))errors.push('Select a gold registration with exactly the same member keys as the selected composite task.');
-   if(!taskKeys.length&&gold.spec.mode&&task.spec.codebook?.task.classification_mode&&gold.spec.mode!==(task.spec.codebook.task.classification_mode==='single_label'?'single':'multi'))errors.push('Gold registration and task must use the same label mode.');
-   for(const member of task.spec.composite?.members||[])if(gold.spec.members?.[member.key]&&gold.spec.members[member.key].mode!==(member.task.codebook.task.classification_mode==='single_label'?'single':'multi'))errors.push('Member “'+member.key+'”: gold registration and codebook must use the same label mode.');
-  }
- }
+ if(edit.kind==='evaluation'&&$('#evaluation-gold-selection')){try{evaluationGoldSelection();}catch(error){errors.push(error.message);}}
+
  return [...new Set(errors)];
 }
 function validateExperimentSelections(){
@@ -259,8 +311,8 @@ function validateExperimentSelections(){
 document.addEventListener('change',e=>{
  if(['task_id','task_ids'].includes(e.target.name)){renderMemberMappings();queryEstimate();}
  if(e.target.name==='preview_variant')updatePreviewCategories();
- if(e.target.name?.startsWith('config_')||e.target.name?.startsWith('member_')||['task_id','task_ids','dataset_id','gold_id','context_column','text_column'].includes(e.target.name))validateExperimentSelections();
- if(e.target.name?.startsWith('member_')||['task_id','task_ids','dataset_id','gold_id','context_column','text_column'].includes(e.target.name))schedulePromptCheck();
+ if(e.target.name==='evaluation_gold_source'||e.target.name?.startsWith('eval_gold_')||e.target.name?.startsWith('config_')||e.target.name?.startsWith('member_')||['task_id','task_ids','dataset_id','gold_id','context_column','text_column'].includes(e.target.name))validateExperimentSelections();
+ if(e.target.name==='evaluation_gold_source'||e.target.name?.startsWith('eval_gold_')||e.target.name?.startsWith('member_')||['task_id','task_ids','dataset_id','gold_id','context_column','text_column'].includes(e.target.name))schedulePromptCheck();
 });
 document.addEventListener('input',e=>{if(e.target.name?.startsWith('config_'))validateExperimentSelections();});
 
