@@ -45,7 +45,7 @@ def test_end_to_end_exports_snapshot(client):
     assert client.put('/api/tasks/' + task + '?revision=1', json=updated).status_code == 200
     assert client.put('/api/tasks/' + task + '?revision=1', json=updated).status_code == 409
     job = finish(client, id)
-    assert (job['done'], job['failed'], job['status']) == (3, 1, 'completed_with_errors')
+    assert (job['done'], job['failed'], job['status']) == (3, 0, 'completed')
     assert job['snapshot']['task']['codebook']['title'] == 'Stance'
     assert job['metrics']['requests'] == 2
     rows = client.get('/api/jobs/' + id + '/results').json()

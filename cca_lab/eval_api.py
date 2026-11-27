@@ -80,18 +80,14 @@ def save_gold(spec: GoldSet, edit_id=None):
             doc_id = data[spec.doc_id_column].strip()
             if not doc_id or doc_id in seen:
                 raise HTTPException(422,f"Row {row['row_no']}: doc_id is empty or duplicated")
-            mappings=spec.members or {'':spec}
-            for key,member in mappings.items():
-                if not data[member.text_column].strip():
-                    raise HTTPException(422,f"Row {row['row_no']}, member '{key}': text is empty")
             seen.add(doc_id)
             try:
-                labels = {key:gold_labels(data[member.gold_column],member) for key,member in spec.members.items()} if spec.members else gold_labels(data[spec.gold_column],spec)
+                labels = {key:gold_labels(data[member.gold_column],member,not (data.get(member.text_column) or '').strip()) for key,member in spec.members.items()} if spec.members else gold_labels(data[spec.gold_column],spec,not (data.get(spec.text_column) or '').strip())
             except ValueError as exc:
                 raise HTTPException(422,f"Row {row['row_no']}: {exc}") from exc
             if spec.members:
-                for key,values in labels.items():counts.update(key+'::'+label for label in values)
-            else:counts.update(labels)
+                for key,values in labels.items():counts.update(key+'::'+label for label in (values or []))
+            else:counts.update(labels or [])
             db.execute('INSERT INTO gold_rows VALUES(?,?,?,?)',(id,row['row_no'],doc_id,dumps(labels)))
         db.execute('UPDATE gold_sets SET label_counts=? WHERE id=?',(dumps(dict(counts)),id))
     return {'id':id, 'revised_from':edit_id if used else None}
@@ -128,13 +124,19 @@ def create_evaluation(spec: NewEvaluation):
         elif mapping['mode'] != task.mode:
             raise HTTPException(422,'Gold dataset and task must use the same label mode')
         # Verify every gold assignment, including empty label sets, before enqueuing any request.
-        for row in db.execute('SELECT row_no,labels FROM gold_rows WHERE gold_id=?',(spec.gold_id,)):
+        for row in db.execute('SELECT g.row_no,g.labels,r.data FROM gold_rows g JOIN records r ON r.dataset_id=? AND r.row_no=g.row_no WHERE g.gold_id=?',(gold['dataset_id'],spec.gold_id)):
             try:
+                data=json.loads(row['data'])
+                def check(assigned,child,column):
+                    empty=not (data.get(column) or '').strip()
+                    if empty and child.empty_text.mode=='not_applicable':return
+                    if assigned is None:raise ValueError('N/A gold for an empty target requires the task’s Not applicable policy.')
+                    validate_labels(assigned,child,allow_empty=empty)
                 if composite:
                     for member in task.composite.members:
-                        try:validate_labels(json.loads(row['labels'])[member.key],member.task)
+                        try:check(json.loads(row['labels'])[member.key],member.task,mapping['members'][member.key]['text_column'])
                         except ValueError as exc:raise ValueError(f"Member '{member.key}': {exc}") from exc
-                else:validate_labels(json.loads(row['labels']),task)
+                else:check(json.loads(row['labels']),task,mapping['text_column'])
             except ValueError as exc:
                 raise HTTPException(422,f"Gold-Row {row['row_no']} does not match task: {exc}") from exc
         dataset = fetch(db,'datasets',gold['dataset_id'])
@@ -306,10 +308,12 @@ def prediction_rows(id, job_id=None, after=0, limit=None):
                 for field in ('evidence','attempt_outputs','alternative_interpretations','candidate_interpretations'):
                     result[field] = json.loads(result[field] or '[]')
                 result['status'] = result['status'] or 'not_processed'
-                result['exact_match'] = set(result['gold_labels']) == set(result['predicted_labels']) if result['predicted_labels'] is not None else False
+                result['exact_match'] = set(result['gold_labels'] or []) == set(result['predicted_labels']) if result['predicted_labels'] is not None else None
                 result.update(variant=run['name'],job_id=run['job_id'],seed=json.loads(run['snapshot'])['query'].get('seed'),fallback_used=result['status']=='fallback')
                 from .executor import component_details
                 with connect() as db:result['component_results']=component_details(db,run['job_id'],row['row_no'])
+                local=next((p for p in result['component_results'] if p.get('empty_target')), {})
+                result.update(empty_target=bool(local),empty_text_policy=local.get('empty_text_policy'),warnings=[w for p in result['component_results'] for w in p.get('warnings',[])])
                 yield result
             cursor = rows[-1]['row_no']
             emitted += len(rows)

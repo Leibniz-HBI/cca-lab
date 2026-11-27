@@ -8,7 +8,7 @@ vm.runInContext(app.slice(app.indexOf('function renderDiagnostics('),app.indexOf
 for(const [key,value] of vm.runInContext('experimentFields.flatMap(x=>x[1].map(f=>[f[0],String(f[2])]))',ctx))elements['[name=config_'+key+']']={value};
 elements['[name=config_prompt_compiler]']={value:'roles'};
 vm.runInContext(`
-assert.equal(configurationValues().context_window[0],null);
+assert.equal(configurationValues().context_window[0],32768);
 $('[name=config_context_window]').value='default,32768,65536';
 assert.equal(configurationValues().context_window.length,3);
 assert.equal(configurationValues().context_window[1],32768);

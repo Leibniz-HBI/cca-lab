@@ -27,7 +27,7 @@ def test_roundtrip_and_execution_semantics(client):
     doc=codebook();response=client.post('/api/tasks/import-cca',json=doc)
     assert response.status_code==201,response.text
     id=response.json()['id'];task=client.get('/api/tasks').json()[0]['spec']
-    assert task['codebook']==doc and set(task)=={'codebook'}
+    assert task['codebook']==doc and set(task)=={'codebook','empty_text'}
     prompt=messages(Task(**task),Query(model='mock',use_context=True),'Wonderful.')
     for value in ['sentence','Explicit praise','Irony','Check attribution.','Positive','Use the preceding sentence']:
         assert value in prompt[0]['content']
@@ -150,7 +150,7 @@ def test_schema_roundtrip_is_lossless_and_not_limited_to_old_task_bounds(client)
     id=created.json()['id']
     assert client.get('/api/tasks/'+id+'/export-cca').json()==doc
     spec=client.get('/api/tasks').json()[0]['spec']
-    assert set(spec)=={'codebook'}
+    assert set(spec)=={'codebook','empty_text'}
     assert spec['codebook']==doc
 
 

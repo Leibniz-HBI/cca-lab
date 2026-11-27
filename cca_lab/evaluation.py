@@ -17,14 +17,17 @@ POLICIES.update(
     valid='All assigned predictions per run, including flagged fallback labels; document subsets may differ.',
     common='Identical intersection of documents with assigned predictions (model or fallback) in every completed, non-cancelled run.',
     failures='Coverage measures valid model responses only; output_coverage also includes fallback assignments. Fallback labels are scored as assigned output. Failed counts include fallbacks; fallback_n reports that subset. Unprocessed records have no fallback.',
-    repetitions='Group identical task/model/parameter configurations, varying only seed. Compute each metric per run, then mean and sample standard deviation (ddof=1). Never pool predictions. Undefined values are omitted per metric; sample_n gives its denominator. SD is null with fewer than two defined runs. Cancelled or unfinished runs are excluded from aggregates and counted explicitly. Error bars show one SD, not a confidence interval.'
+    repetitions='Group identical task/model/parameter configurations, varying only seed. Compute each metric per run, then mean and sample standard deviation (ddof=1). Never pool predictions. Undefined values are omitted per metric; sample_n gives its denominator. SD is null with fewer than two defined runs. Cancelled or unfinished runs are excluded from aggregates and counted explicitly. Error bars show one SD, not a confidence interval.',
+    empty_text='Empty targets are warnings, handled locally by the task policy. No-label and default-category assignments are scored and have no model confidence. N/A is outside the label set and excluded from member scoring and coverage denominators. Overall composite scoring uses applicable members; items with no applicable member are excluded. A category-only confusion matrix is unavailable when single-label results include empty sets. Empty context is unavailable context, never a classification failure.'
 )
 
 
-def gold_labels(value, spec):
+def gold_labels(value, spec, empty_target=False):
     value = value.strip()
+    if empty_target and value.upper() in ('NA','N/A'):
+        return None
     if not value:
-        if spec.mode == 'multi' and spec.allow_empty:
+        if empty_target or spec.mode == 'multi' and spec.allow_empty:
             return []
         raise ValueError('Empty gold label')
     labels = [v.strip() for v in value.split(spec.separator)] if spec.mode == 'multi' else [value]
@@ -49,7 +52,7 @@ def binary_metrics(tp, fp, fn, tn):
                 support=tp + fn, predicted_support=tp + fp, tp=tp, fp=fp, fn=fn, tn=tn)
 
 
-def score(gold, predicted, labels, mode):
+def score(gold, predicted, labels, mode, applicability=None):
     """Matrices are restricted to the explicitly selected evaluation subset."""
     import numpy as np
     from sklearn.metrics import cohen_kappa_score, matthews_corrcoef, confusion_matrix
@@ -66,12 +69,15 @@ def score(gold, predicted, labels, mode):
             y[row,index[label]] = True
         for label in prediction:
             p[row,index[label]] = True
-    tp = np.count_nonzero(y & p, axis=0)
-    fp = np.count_nonzero(~y & p, axis=0)
-    fn = np.count_nonzero(y & ~p, axis=0)
-    tn = n - tp - fp - fn
+    mask = np.ones((n,k),dtype=bool)
+    if applicability is not None:
+        mask = np.array([[label in applicable for label in labels] for applicable in applicability],dtype=bool)
+    tp = np.count_nonzero(mask & y & p, axis=0)
+    fp = np.count_nonzero(mask & ~y & p, axis=0)
+    fn = np.count_nonzero(mask & y & ~p, axis=0)
+    tn = np.count_nonzero(mask & ~y & ~p, axis=0)
     per_class = [dict(label=label, **binary_metrics(int(tp[i]),int(fp[i]),int(fn[i]),int(tn[i]))) for i,label in enumerate(labels)]
-    summary = {'accuracy': float(np.mean(np.all(y == p, axis=1))), 'hamming_loss': float(np.mean(y != p)), 'label_accuracy': float(np.mean(y == p))}
+    summary = {'accuracy': float(np.mean(np.all((y == p) | ~mask, axis=1))), 'hamming_loss': ratio(int(np.count_nonzero(mask & (y != p))),int(mask.sum())), 'label_accuracy': ratio(int(np.count_nonzero(mask & (y == p))),int(mask.sum()))}
     support_sum = sum(c['support'] for c in per_class)
     pooled = binary_metrics(int(tp.sum()),int(fp.sum()),int(fn.sum()),int(tn.sum()))
     for metric in ('precision','recall','f1'):
@@ -94,14 +100,17 @@ def score(gold, predicted, labels, mode):
         matrix = None
     else:
         summary['hamming_loss'] = 1.0 - summary['accuracy']
-        truth, prediction = [x[0] for x in gold], [x[0] for x in predicted]
+        # An explicit empty-target no-label policy is an accepted empty set even
+        # in single-label instruments. Encode it outside the category vocabulary.
+        truth, prediction = [index[x[0]] if x else -1 for x in gold], [index[x[0]] if x else -1 for x in predicted]
         with warnings.catch_warnings():
             warnings.simplefilter('ignore',RuntimeWarning)
             warnings.simplefilter('ignore',UserWarning)
-            kappa = float(cohen_kappa_score(truth,prediction,labels=labels))
+            kappa = float(cohen_kappa_score(truth,prediction,labels=[*range(k), *([-1] if -1 in truth or -1 in prediction else [])]))
             summary['kappa'] = kappa if math.isfinite(kappa) else None
             summary['mcc'] = float(matthews_corrcoef(truth,prediction))
-        matrix = confusion_matrix(truth,prediction,labels=labels).tolist()
+        # Do not silently drop no-label decisions from a category-only matrix.
+        matrix = None if -1 in truth or -1 in prediction else confusion_matrix(truth,prediction,labels=list(range(k))).tolist()
     return {'n':n,'summary':summary,'per_class':per_class,'confusion_matrix':matrix}
 
 
@@ -124,6 +133,10 @@ def build_report(evaluation_id):
     task_snapshot = json.loads(evaluation['task_snapshot'])
     from .models import Task
     task = Task.model_validate(task_snapshot['task'])
+    from .empty_text import inapplicable_rows
+    with connect() as db:excluded=inapplicable_rows(db,json.loads(runs[0]['snapshot']),gold_set['dataset_id'])[None]
+    applicable=set(gold)-excluded
+    common.intersection_update(applicable)
     labels = [c.id for c in task.categories]
     report = {'schema_version':2,'framework_version':__version__,'evaluation_id':evaluation_id,'name':evaluation['name'],'generated':time.time(),
               'task_snapshot':task_snapshot,'gold':{'id':gold_set['id'],'total':len(gold),'spec':json.loads(gold_set['spec']),'label_counts':json.loads(gold_set['label_counts'])},
@@ -133,11 +146,14 @@ def build_report(evaluation_id):
             predictions = {r['row_no']:json.loads(r['labels']) for r in db.execute("SELECT row_no,labels FROM results WHERE job_id=? AND status IN ('ok','fallback') ORDER BY row_no",(run['id'],))}
             from .diagnostics import job_diagnostics
             diagnostics=job_diagnostics(db,run)
+            policy_rows={r[0] for r in db.execute("SELECT DISTINCT row_no FROM components WHERE job_id=? AND json_extract(result,'$.empty_target')=1 AND status='ok'",(run['id'],))}
+            processed_rows={r[0] for r in db.execute('SELECT row_no FROM results WHERE job_id=?',(run['id'],))}
+        predictions={row:value for row,value in predictions.items() if row in applicable}
         exact_all = sum(set(prediction)==set(gold[row]) for row,prediction in predictions.items())
         item = {'job_id':run['id'],'variant':run['variant_name'],'status':run['status'],'snapshot':json.loads(run['snapshot']),
                 'diagnostics':diagnostics,
-                'gold_n':len(gold),'valid_n':len(predictions)-run['fallback_count'],'prediction_n':len(predictions),'fallback_n':run['fallback_count'],'failed_n':run['failed'],'unprocessed_n':len(gold)-run['done'],
-                'coverage':(len(predictions)-run['fallback_count'])/len(gold),'output_coverage':len(predictions)/len(gold),'accuracy_all':exact_all/len(gold),
+                'gold_n':len(gold),'applicable_n':len(applicable),'not_applicable_n':len(excluded),'policy_assigned_n':len(policy_rows&applicable),'valid_n':len(predictions)-run['fallback_count'],'prediction_n':len(predictions),'fallback_n':run['fallback_count'],'failed_n':run['failed'],'unprocessed_n':len(applicable-processed_rows),
+                'coverage':(len(predictions)-run['fallback_count'])/len(applicable) if applicable else None,'output_coverage':len(predictions)/len(applicable) if applicable else None,'accuracy_all':exact_all/len(applicable) if applicable else None,
                 'runtime':runtime_metrics(run),'requests':run['requests'],'prompt_tokens':run['prompt_tokens'],'completion_tokens':run['completion_tokens']}
         for scope, rows in (('valid',list(predictions)),('common',sorted(common.intersection(predictions)))):
             result = score([gold[row] for row in rows],[predictions[row] for row in rows],labels,task.mode)

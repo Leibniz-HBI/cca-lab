@@ -81,8 +81,12 @@ A bad member invalidates that combined item's entire answer, and retries regener
 all of its members together. Valid other items in the same batch are retained.
 Independent member/category components retain their separate retry budgets.
 Pause, restart, cancellation and automatic output-budget increases use the existing
-durable request machinery. Incomplete/empty target texts reject the source item;
-they are never silently interpreted as empty multi-label assignments.
+durable request machinery. Empty targets produce warnings and receive each pinned
+ordinary task's empty-text policy: no labels (the default), N/A outside the label
+set, or a chosen category. They consume no model attempts. Available siblings
+continue to run; combined prompts request only nonempty targets and merge local
+empty-target outcomes into the final tuple. Empty context means unavailable
+context. See [RUNTIME_DIAGNOSTICS.md](RUNTIME_DIAGNOSTICS.md#empty-targets-and-context).
 
 ## Metrics and saved outputs
 

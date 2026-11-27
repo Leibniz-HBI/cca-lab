@@ -8,6 +8,7 @@ from .db import connect,dumps,uid
 from .models import Task,Query,Profile,CompositeTask,load_task
 from .experiment import prepare_item,batches,compile_request,perform
 from .diagnostics import next_output_budget,warning
+from .empty_text import initial_result, input_warnings
 
 
 log=logging.getLogger("cca_lab.executor")
@@ -41,12 +42,21 @@ def request_once(job, snapshot, category, items, client):
         db.execute('UPDATE jobs SET requests=requests+1 WHERE id=?',(job['id'],))
     log.debug('llm_request_started job_id=%s request_id=%s strategy=%s samples=%s',job['id'],rid,q.strategy,len(items))
     out=perform(profile,q,target,wire_items,path,body,client)
+    for item in items:
+        for diagnostic in input_warnings(item,task):
+            if diagnostic not in out.setdefault('warnings',[]):out['warnings'].append(diagnostic)
     log.debug('llm_request_completed job_id=%s request_id=%s valid=%s samples=%s seconds=%s',job['id'],rid,sum(r['status']=='ok' for r in out['results'].values()),len(items),out['seconds'])
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
         for item in items:
             result=out['results'][item['id']]
-            attempts=db.execute('SELECT attempts FROM components WHERE job_id=? AND row_no=? AND category=?',(job['id'],int(item['id']),category)).fetchone()[0]
+            stored=db.execute('SELECT attempts,result FROM components WHERE job_id=? AND row_no=? AND category=?',(job['id'],int(item['id']),category)).fetchone()
+            attempts=stored['attempts'];previous=json.loads(stored['result'] or '{}')
+            if previous.get('tasks'):result['tasks']={**previous['tasks'],**result.get('tasks',{})}
+            notes=[*previous.get('warnings',[])]
+            for note in result.get('warnings',[]):
+                if note not in notes:notes.append(note)
+            result['warnings']=notes
             status=result['status']
             if status!='ok' and attempts>=q.retries+1:status='failed'
             result['status']=status
@@ -86,9 +96,12 @@ def aggregate(db, job, snapshot, row_no, categories):
     rows={r['category']:r for r in db.execute('SELECT * FROM components WHERE job_id=? AND row_no=?',(job['id'],row_no))}
     if len(rows)!=len(categories) or any(r['status']=='pending' for r in rows.values()):return None
     q=Query(**snapshot['query']);parts=[json.loads(rows[c]['result'] or '{}') for c in categories]
-    failed=any(r['status']!='ok' for r in rows.values())
-    result=dict(labels=[],rationale=None,status='failed' if failed else 'ok',error=None,raw=None,attempts=0,seconds=0,prompt_tokens=0,completion_tokens=0,evidence=[],thinking=None,attempt_outputs=[],candidate_interpretations=[],alternative_interpretations=[],self_reported_confidence=None)
-    if len(categories)==1 and categories[0]=='':result.update({k:v for k,v in parts[0].items() if k not in ('status','error','retry_max_tokens')})
+    failed=any(r['status'] not in ('ok','not_applicable') for r in rows.values())
+    status='failed' if failed else 'not_applicable' if all(r['status']=='not_applicable' for r in rows.values()) else 'ok'
+    result=dict(labels=[],rationale=None,status=status,error=None,raw=None,attempts=0,seconds=0,prompt_tokens=0,completion_tokens=0,evidence=[],thinking=None,attempt_outputs=[],candidate_interpretations=[],alternative_interpretations=[],self_reported_confidence=None)
+    if parts[0].get('empty_target'):
+        result.update({k:v for k,v in parts[0].items() if k not in ('status','error','retry_max_tokens')})
+    elif len(categories)==1 and categories[0]=='':result.update({k:v for k,v in parts[0].items() if k not in ('status','error','retry_max_tokens')})
     else:
         result['labels']=[c for c,part in zip(categories,parts) if c in part.get('labels',[])]
         if q.rationale:result['rationale']='\n\n'.join(f'{c}: {part.get("rationale", "No valid decision")}' for c,part in zip(categories,parts))
@@ -128,12 +141,14 @@ def run_window(job, stopping, save_result):
         completed={r[0] for r in db.execute('SELECT row_no FROM results WHERE job_id=? AND row_no>? AND row_no<=?',(job['id'],job['cursor'],rows[-1]['row_no']))}
         items=[]
         for row in rows:
-            error=None
-            try:items.append(prepare_item(row['row_no'],json.loads(row['data']),snapshot))
+            error=None;item=None
+            try:
+                item=prepare_item(row['row_no'],json.loads(row['data']),snapshot);items.append(item)
             except ValueError as exc:error=str(exc)
             if row['row_no'] in completed:continue
             for category in categories:
-                db.execute('INSERT OR IGNORE INTO components(job_id,row_no,category,status,result) VALUES(?,?,?,?,?)',(job['id'],row['row_no'],category,'failed' if error else 'pending',dumps({'status':'failed','error':error}) if error else None))
+                initial={'status':'failed','error':error} if error else initial_result(task,q,item,category)
+                db.execute('INSERT OR IGNORE INTO components(job_id,row_no,category,status,result) VALUES(?,?,?,?,?)',(job['id'],row['row_no'],category,initial['status'],dumps(initial)))
         # Interrupted requests remain charged; do not reset retry budgets on resume.
         db.execute("UPDATE components SET status='failed',result=? WHERE job_id=? AND status='pending' AND attempts>=?",(dumps({'status':'failed','error':'Attempt budget exhausted after interrupted request'}),job['id'],q.retries+1))
     groups=list(batches(items,q));guard_paused=False

@@ -160,6 +160,8 @@ def prediction_rows(prediction):
                 out.update(seed=snapshot['query'].get('seed'),fallback_used=out['status']=='fallback',status=out['status'] or 'not_processed',task_id=snapshot['task_id'],task_name=run['task_name'],job_id=run['id'])
                 from .executor import component_details
                 with connect() as db:out['component_results']=component_details(db,run['id'],row['row_no'])
+                local=next((p for p in out['component_results'] if p.get('empty_target')), {})
+                out.update(empty_target=bool(local),empty_text_policy=local.get('empty_text_policy'),warnings=[w for p in out['component_results'] for w in p.get('warnings',[])])
                 out['configuration']=snapshot['query']
                 out.update(composite_id=None,composite_name=None,member_key=None,task_revision=snapshot['task_revision'],request_ids=[])
                 yield out
@@ -179,10 +181,10 @@ def build_artifacts(prediction):
         dataset=fetch(db,'datasets',prediction['dataset_id'])
         manifest=info(db,prediction,True)
     columns=json.loads(dataset['columns_json'])
-    meta=['composite_id','composite_name','member_key','task_revision','request_ids','component_results','configuration','self_reported_confidence','alternative_interpretations','candidate_interpretations','seed','fallback_used','job_id','task_id','task_name','row_no','labels','rationale','evidence','thinking','attempt_outputs','status','error','raw','attempts','seconds','prompt_tokens','completion_tokens']
+    meta=['composite_id','composite_name','member_key','task_revision','request_ids','component_results','configuration','warnings','empty_target','empty_text_policy','self_reported_confidence','alternative_interpretations','candidate_interpretations','seed','fallback_used','job_id','task_id','task_name','row_no','labels','rationale','evidence','thinking','attempt_outputs','status','error','raw','attempts','seconds','prompt_tokens','completion_tokens']
     fields=['source.'+c for c in columns]+['prediction.'+c for c in meta]
     integer={'seed','row_no','task_revision','attempts','prompt_tokens','completion_tokens'}
-    schema=pa.schema([(f,pa.bool_() if f=='prediction.fallback_used' else pa.int64() if f.startswith('prediction.') and f[11:] in integer else pa.float64() if f in ('prediction.seconds','prediction.self_reported_confidence') else pa.string()) for f in fields])
+    schema=pa.schema([(f,pa.bool_() if f in ('prediction.fallback_used','prediction.empty_target') else pa.int64() if f.startswith('prediction.') and f[11:] in integer else pa.float64() if f in ('prediction.seconds','prediction.self_reported_confidence') else pa.string()) for f in fields])
     with ExitStack() as stack:
         csvfile=stack.enter_context((staging/'results.csv').open('w',encoding='utf-8-sig',newline=''))
         jsonfile=stack.enter_context((staging/'results.json').open('w',encoding='utf-8'))

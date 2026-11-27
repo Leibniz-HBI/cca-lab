@@ -44,6 +44,8 @@ def build(evaluation, gold_set, gold, runs):
     eligible = [r for r in runs if r['status'] in ('completed', 'completed_with_errors')]
     outputs = {}
     runtime_diagnostics={}
+    from .empty_text import inapplicable_rows
+    with connect() as db:excluded=inapplicable_rows(db,json.loads(runs[0]['snapshot']),gold_set['dataset_id'])
     for run in runs:
         snapshot = json.loads(run['snapshot'])
         with connect() as db:
@@ -54,7 +56,7 @@ def build(evaluation, gold_set, gold, runs):
             outputs[run['id']] = {}
             for row in rows:
                 values=task_results(db,run['id'],row,snapshot)
-                outputs[run['id']][row]={key:{field:value.get(field) for field in ('status','labels','self_reported_confidence','binary_confidence') if field in value} for key,value in values.items()}
+                outputs[run['id']][row]={key:{field:value.get(field) for field in ('status','labels','self_reported_confidence','binary_confidence','empty_target') if field in value} for key,value in values.items()}
     base = dict(schema_version=3, framework_version=__version__, evaluation_id=evaluation['id'], name=evaluation['name'],
                 generated=time.time(), task_snapshot=task_snapshot,
                 gold={'id':gold_set['id'],'total':len(gold),'spec':json.loads(gold_set['spec']),'label_counts':json.loads(gold_set['label_counts'])},
@@ -68,18 +70,20 @@ def build(evaluation, gold_set, gold, runs):
     for key in [None, *definitions]:
         member = definitions.get(key)
         labels = [c.id for c in member.task.categories] if member else [m.key+'::'+c.id for m in task.composite.members for c in m.task.categories]
-        truth = {row: values[key] if member else [k+'::'+label for k, assigned in values.items() for label in assigned] for row,values in gold.items()}
+        applicable=set(gold)-excluded[key]
+        truth = {row: values[key] if member else [k+'::'+label for k, assigned in values.items() if row not in excluded[k] for label in (assigned or [])] for row,values in gold.items()}
         predicted, valid = {}, {}
         for run in runs:
             assigned, successful = {}, set()
             for row, values in outputs[run['id']].items():
-                selected = [values[key]] if member else list(values.values())
+                if row not in applicable:continue
+                selected = [values[key]] if member else [v for v in values.values() if v['status']!='not_applicable']
                 if all(v['status'] in ('ok','fallback') for v in selected):
-                    assigned[row] = values[key]['labels'] if member else [k+'::'+label for k,v in values.items() for label in v['labels']]
+                    assigned[row] = values[key]['labels'] if member else [k+'::'+label for k,v in values.items() if v['status']!='not_applicable' for label in (v['labels'] or [])]
                 if all(v['status']=='ok' for v in selected):
                     successful.add(row)
             predicted[run['id']], valid[run['id']] = assigned, successful
-        common = set(gold) if eligible else set()
+        common = set(applicable) if eligible else set()
         for run in eligible:
             common.intersection_update(predicted[run['id']])
         report = {**base, 'labels':labels, 'mode':member.task.mode if member else 'multi',
@@ -90,14 +94,16 @@ def build(evaluation, gold_set, gold, runs):
             fallback = len(predictions)-len(valid[run['id']])
             item = {'job_id':run['id'],'variant':run['variant_name'],'status':run['status'],'snapshot':member_snapshot(snapshot,member) if member else snapshot,
                     'diagnostics':runtime_diagnostics[run['id']],
-                    'gold_n':len(gold),'valid_n':len(valid[run['id']]),'prediction_n':len(predictions),'fallback_n':fallback,
-                    'failed_n':len(outputs[run['id']])-len(valid[run['id']]),'unprocessed_n':len(gold)-len(outputs[run['id']]),
-                    'coverage':len(valid[run['id']])/len(gold),'output_coverage':len(predictions)/len(gold),
-                    'accuracy_all':sum(set(value)==set(truth[row]) for row,value in predictions.items())/len(gold),
+                    'gold_n':len(gold),'applicable_n':len(applicable),'not_applicable_n':len(excluded[key]),'valid_n':len(valid[run['id']]),'prediction_n':len(predictions),'fallback_n':fallback,
+                    'failed_n':len(set(outputs[run['id']])&applicable)-len(valid[run['id']]),'unprocessed_n':len(applicable-set(outputs[run['id']])),
+                    'policy_assigned_n':sum(any(v.get('empty_target') for v in ([values[key]] if member else list(values.values()))) for row,values in outputs[run['id']].items() if row in applicable),
+                    'coverage':len(valid[run['id']])/len(applicable) if applicable else None,'output_coverage':len(predictions)/len(applicable) if applicable else None,
+                    'accuracy_all':sum(set(value)==set(truth[row]) for row,value in predictions.items())/len(applicable) if applicable else None,
                     'runtime':runtime_metrics(run), 'requests':run['requests'] if not member else None,
                     'prompt_tokens':run['prompt_tokens'] if not member else None,'completion_tokens':run['completion_tokens'] if not member else None}
             for scope, rows in [('valid',sorted(predictions)),('common',sorted(common & predictions.keys()))]:
-                result = score([truth[row] for row in rows],[predictions[row] for row in rows],labels,report['mode'])
+                applicability = None if member else [{m.key+'::'+c.id for m in task.composite.members if row not in excluded[m.key] for c in m.task.categories} for row in rows]
+                result = score([truth[row] for row in rows],[predictions[row] for row in rows],labels,report['mode'],applicability)
                 confidence, binary = {}, {}
                 if member:
                     pairs = [(outputs[run['id']][row][key].get('self_reported_confidence'),int(set(predictions[row])==set(truth[row])))
@@ -147,7 +153,7 @@ def prediction_rows(evaluation, gold_set, runs, job_id=None, after=0, limit=None
                     value = values[member.key]
                     yield {'row_no':row['row_no'],'doc_id':row['doc_id'],'text':data[snapshot['member_mappings'][member.key]['text_column']],
                         'gold_labels':truth[member.key],'predicted_labels':value['labels'],
-                        'exact_match':value['labels'] is not None and set(value['labels'])==set(truth[member.key]),
+                        'exact_match':set(value['labels'])==set(truth[member.key] or []) if value['labels'] is not None else None,
                         'variant':run['name'],'job_id':run['job_id'],'seed':snapshot['query'].get('seed'),
                         'composite_id':snapshot['task_id'],'member_key':member.key,'task_id':member.task_id,
                         'task_revision':member.task_revision,'component_results':[], 'attempt_outputs':[],
@@ -180,8 +186,8 @@ def agreement_rows(group_id, first, eligible, duplicates, cancelled, after, limi
                         output=values[member.key]
                         outputs.append({'status':output['status'],'labels':dumps(output['labels'] or [])})
                     else:
-                        statuses={v['status'] for v in values.values()}
-                        status='ok' if statuses=={'ok'} else 'fallback' if statuses<={'ok','fallback'} else 'failed'
+                        statuses={v['status'] for v in values.values()}-{'not_applicable'}
+                        status='not_applicable' if not statuses else 'ok' if statuses=={'ok'} else 'fallback' if statuses<={'ok','fallback'} else 'failed'
                         outputs.append({'status':status,'labels':dumps([k+'::'+label for k,v in values.items() for label in (v['labels'] or [])])})
                 labels=[c.id for c in member.task.categories] if member else [m.key+'::'+c.id for m in task.composite.members for c in m.task.categories]
                 yield {'group_id':experiment_key(member_snapshot(snapshot,member)) if member else group_id,'task_id':member.task_id if member else snapshot['task_id'],

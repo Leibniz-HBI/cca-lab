@@ -151,6 +151,7 @@ def normalize_response_labels(labels, task):
 
 
 def parse_result(raw, task, text=None):
+    from .evidence import source_quote
     obj = json.loads(raw)
     expected = ({"candidate_interpretations"} if task.alternatives else set()) | ({"self_reported_confidence"} if task.confidence else set()) | {"labels"} | ({"rationale"} if task.rationale else set()) | ({"evidence"} if task.evidence else set())
     if not isinstance(obj, dict) or set(obj) != expected:
@@ -167,14 +168,16 @@ def parse_result(raw, task, text=None):
                     or not isinstance(evidence["label"], str) or evidence["label"] not in {c.id for c in task.categories}
                     or not isinstance(evidence["quote"], str) or not evidence["quote"].strip()):
                 raise ValueError("Invalid evidence or unknown codebook label")
-            key = (evidence["label"], evidence["quote"])
+            quote, start, end, normalized = source_quote(evidence['quote'], text)
+            key = (evidence["label"], quote)
             if key in seen:
                 raise ValueError("Duplicate evidence")
             seen.add(key)
-            if text is None or evidence["quote"] not in text:
-                raise ValueError("Evidence quote is not an exact substring of the input text")
-            evidence["start"] = text.index(evidence["quote"])
-            evidence["end"] = evidence["start"] + len(evidence["quote"])
+            if normalized:
+                evidence['original_quote'] = evidence['quote']
+                obj.setdefault('warnings', []).append({'code': 'evidence_typography_normalized', 'level': 'warning',
+                    'message': 'Evidence punctuation, spacing or quote escaping was aligned to a unique exact target-text span. The original model quote is retained.'})
+            evidence.update(quote=quote, start=start, end=end)
     if task.confidence:
         value = obj["self_reported_confidence"]
         if type(value) not in (int, float) or not 0 <= value <= 1:
@@ -195,8 +198,15 @@ def parse_result(raw, task, text=None):
             if not isinstance(alt['boundary_note'], str) or not isinstance(alt['justification'], str) or not alt['justification'].strip():
                 raise ValueError("Candidates need justification and boundary note")
             quotes = alt['supporting_quotes']
-            if not isinstance(quotes, list) or any(not isinstance(q, str) or not q.strip() or text is None or q not in text for q in quotes):
+            if not isinstance(quotes, list) or any(not isinstance(q, str) or not q.strip() for q in quotes):
                 raise ValueError("Candidate quotes must be exact substrings of the input")
+            aligned = [source_quote(q, text) for q in quotes]
+            if any(q[3] for q in aligned):
+                alt['original_supporting_quotes'] = list(quotes)
+                obj.setdefault('warnings', []).append({'code': 'evidence_typography_normalized', 'level': 'warning',
+                    'message': 'Candidate quote punctuation, spacing or escaping was aligned to unique exact target-text spans. Original quotes are retained.'})
+            alt['supporting_quotes'] = [q[0] for q in aligned]
+            quotes = alt['supporting_quotes']
             if len(set(quotes)) != len(quotes):
                 raise ValueError("Duplicate candidate quotes")
         primary = tuple(sorted(obj["labels"]))

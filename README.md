@@ -140,7 +140,7 @@ Each export contains **one row per input record, task, configuration and seed ru
 | Parquet | Zstandard compression; flat columns matching CSV, nested values encoded as JSON strings |
 | Manifest | Configuration snapshots, task revisions, job identities and runtime measurements |
 
-CSV prefixes potentially executable spreadsheet formula strings with an apostrophe. JSON/JSONL and Parquet retain raw strings. Input IDs such as `001` remain strings. Unassigned failures use null labels; fallback assignments retain the default label and a fallback flag; valid empty multi-label predictions use `[]`.
+CSV prefixes potentially executable spreadsheet formula strings with an apostrophe. JSON/JSONL and Parquet retain raw strings. Input IDs such as `001` remain strings. Unassigned failures use null labels; fallback assignments retain the default label and a fallback flag; valid empty label sets use `[]`. Empty targets/context produce warnings. Each ordinary task defines whether an empty target receives no labels, N/A outside the label set, or a chosen category; other composite members continue. N/A is excluded from scoring. See [empty-text policies](RUNTIME_DIAGNOSTICS.md#empty-targets-and-context).
 
 Individual classification-job exports retain the previous behavior: completed result rows only, downloaded on demand as CSV/JSONL/Parquet. Prediction exports additionally include unprocessed rows and persist all formats on disk.
 

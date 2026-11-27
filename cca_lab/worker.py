@@ -62,7 +62,7 @@ def save_import(did, batch, total):
 
 
 def save_result(job_id, row_no, result):
-    log.log(logging.WARNING if result["status"] != "ok" else logging.DEBUG,
+    log.log(logging.WARNING if result["status"] in ('failed','fallback') else logging.DEBUG,
             "classification_result job_id=%s row=%s status=%s attempts=%s seconds=%s",
             job_id, row_no, result["status"], result["attempts"], result["seconds"])
     with connect() as db:
@@ -71,7 +71,7 @@ def save_result(job_id, row_no, result):
             result["attempts"], result["seconds"], result["prompt_tokens"], result["completion_tokens"], dumps(result.get("evidence", [])), result.get("thinking"), dumps(result.get("attempt_outputs", [])), max(int(bool(result["error"])),sum(bool(a.get("error")) for a in result.get("attempt_outputs", []))), result.get("self_reported_confidence"), dumps(result.get("alternative_interpretations", [])), dumps(result.get("candidate_interpretations", [])))).rowcount
         if inserted:
             db.execute("UPDATE jobs SET done=done+1,failed=failed+?,fallback_count=fallback_count+?,updated=?,last_error=COALESCE(?,last_error) WHERE id=?", (
-                int(result["status"] != "ok"), int(result["status"] == "fallback"), time.time(), result["error"], job_id))
+                int(result["status"] in ('failed','fallback')), int(result["status"] == "fallback"), time.time(), result["error"], job_id))
 
 
 def run_batch(job):

@@ -164,7 +164,7 @@ def job_diagnostics(db, job):
         completed+=1
         meta=dict(row)
         diagnostics=length_diagnostics(meta,query)
-        stored=json.loads(row['warnings'] or '[]')
+        stored=[w for w in json.loads(row['warnings'] or '[]') if w['code'] not in ('empty_target','empty_context')]
         for item in [*stored,*diagnostics['warnings']]:
             found.setdefault(item['code'],{**item,'occurrences':0})
             # Some diagnostics were stored and can also be recomputed; count once/request.
@@ -174,6 +174,14 @@ def job_diagnostics(db, job):
                 and (row['error'] or row['invalid_results'])):
             totals.append((diagnostics['observed_total_tokens'],token_count(row['prompt_tokens'])))
         if row['error'] or (row['invalid_results'] and not row['valid_results']):bad+=1
+    # Input warnings also exist for items with no API call. Count source items,
+    # not duplicated binary-category components or repeated requests.
+    for row in db.execute('''SELECT w.value,COUNT(DISTINCT c.row_no) AS occurrences
+        FROM components c,json_each(c.result,'$.warnings') w
+        WHERE c.job_id=? AND json_extract(w.value,'$.code') IN ('empty_target','empty_context')
+        GROUP BY json_extract(w.value,'$.code'),json_extract(w.value,'$.member_key')''',(job['id'],)):
+        diagnostic=json.loads(row['value'])
+        found[diagnostic['code']+'::'+str(diagnostic.get('member_key'))]={**diagnostic,'occurrences':row['occurrences'],'scope':'items'}
     if len(totals)>=2:
         ceiling,n=Counter(total for total,prompt in totals).most_common(1)[0]
         if n>=2:

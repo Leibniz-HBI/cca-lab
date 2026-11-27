@@ -8,6 +8,7 @@ from copy import deepcopy
 
 from .db import dumps
 from .models import CompositeTask, Task, Query, load_task, validate_labels
+from .empty_text import text_value, empty_result
 
 
 def resolve_definition(db, task):
@@ -96,9 +97,10 @@ def prepare(row_no, data, snapshot):
         ):
             if not required and (not query.use_context or not column):
                 continue
-            value = data.get(column)
-            if not isinstance(value, str) or required and not value.strip():
-                raise ValueError(f"Member '{key}': empty or missing {'target text' if required else 'context'}")
+            try:
+                value = text_value(data.get(column))
+            except ValueError as exc:
+                raise ValueError(f"Member '{key}': {exc}") from exc
             if len(value) > maximum:
                 if query.overlong == 'error':
                     raise ValueError(f"Member '{key}': {'text' if required else 'context'} exceeds its character limit")
@@ -183,8 +185,22 @@ def compile_composite(task, query, profile, items, decision=''):
         'required': ['id', 'tasks'], 'additionalProperties': False}
     schema = {'type': 'object', 'properties': {'results': {'type': 'array', 'items': item_schema,
               'minItems': len(items), 'maxItems': len(items)}}, 'required': ['results'], 'additionalProperties': False}
+    incomplete = any(not i['inputs'][key].strip() for i in items for key in schemas)
+    if incomplete:
+        alternatives = []
+        for item in items:
+            active = {key: value for key, value in schemas.items() if item['inputs'][key].strip()}
+            alternatives.append({'type': 'object', 'properties': {
+                'id': {'type': 'string', 'enum': [item['id']]},
+                'tasks': {'type': 'object', 'properties': active, 'required': list(active), 'additionalProperties': False}},
+                'required': ['id', 'tasks'], 'additionalProperties': False})
+        schema['properties']['results']['items'] = alternatives[0] if len(alternatives) == 1 else {'anyOf': alternatives}
+        system += ('\n\n# Unavailable targets\nSome targets are empty or unavailable. Each final sample lists classify_members. '
+                   'Return exactly those task members, omitting empty targets; their task-defined results are assigned locally. '
+                   'empty_target_results supplies those fixed decisions; use them only where documented dependencies permit, and never change them. '
+                   'Continue classifying available targets. Never invent a missing post from other inputs. Empty context is unavailable context.')
     system += ('\n\n# Response envelope\nReturn only {"results":[{"id":"...","tasks":{...}}]} matching '
-               'the response schema. Copy every item ID exactly once and include every member exactly once. '
+               'the response schema. Copy every item ID exactly once and include every requested member exactly once. '
                'Category IDs are scoped to their member. Confidence, when requested, concerns that member only. '
                'Examples contain supplied annotations only; missing evidence or confidence is not a negative finding. '
                'Member examples are unrelated partial annotations, never an invented combined item.')
@@ -207,7 +223,10 @@ def compile_composite(task, query, profile, items, decision=''):
                 example_id = 'composite-example-' + str(index + 1)
                 chat.extend([{'role': 'user', 'content': dumps({'samples': [{'id': example_id, 'inputs': example['inputs']}]})},
                              {'role': 'assistant', 'content': dumps({'results': [{'id': example_id, 'tasks': example['tasks']}]})}])
-    chat.append({'role': 'user', 'content': dumps({'samples': items})})
+    samples = [{**i, 'classify_members': [key for key in schemas if i['inputs'][key].strip()],
+                'empty_target_results': {m.key: {k:v for k,v in empty_result(m.task).items() if k in ('status','labels')}
+                    for m in task.composite.members if not i['inputs'][m.key].strip()}} for i in items] if incomplete else items
+    chat.append({'role': 'user', 'content': dumps({'samples': samples})})
     path, body = request_body(query, profile, chat, schema)
     return path, body, task
 
@@ -215,11 +234,19 @@ def compile_composite(task, query, profile, items, decision=''):
 def parse_composite(obj, task, query, item):
     from .jobs import resolved_task
     from .llm import parse_result
-    keys = {m.key for m in task.composite.members}
-    if not isinstance(obj, dict) or set(obj) != {'tasks'} or not isinstance(obj['tasks'], dict) or set(obj['tasks']) != keys:
-        raise ValueError('Combined response must contain exactly every composite task member')
+    keys = {m.key for m in task.composite.members if item['inputs'][m.key].strip()}
+    all_keys = {m.key for m in task.composite.members}
+    if (not isinstance(obj, dict) or set(obj) != {'tasks'} or not isinstance(obj['tasks'], dict)
+            or not keys <= set(obj['tasks']) <= all_keys):
+        raise ValueError('Combined response must include every requested nonempty member and no unknown task members')
     parsed = {}
     for member in task.composite.members:
+        if member.key not in keys:
+            parsed[member.key] = empty_result(member.task)
+            if member.key in obj['tasks']:
+                parsed[member.key]['warnings'] = [{'code': 'empty_target_output_ignored', 'level': 'warning',
+                    'message': 'The model returned an output for an empty target. It was ignored and the task-defined empty-text policy was applied.'}]
+            continue
         try:
             parsed[member.key] = parse_result(dumps(obj['tasks'][member.key]), resolved_task(member.task, query), item['inputs'][member.key])
         except (ValueError, TypeError) as exc:
@@ -241,12 +268,18 @@ def task_results(db, job_id, row_no, snapshot):
         values = [json.loads(p['result'] or '{}') for p in parts]
         attempts = sum(p['attempts'] for p in parts)
         out = {'status': status, 'labels': None, 'attempts': attempts,
+               'empty_target': False, 'empty_text_policy': None,
                'request_ids': list(dict.fromkeys(rid for p in parts for rid in json.loads(p['request_ids']))),
                'error': '; '.join(v.get('error', '') for v in values if v.get('error')) or None,
                'task_id': member.task_id, 'task_revision': member.task_revision, 'task_name': member.task.name,
                'evidence': [], 'rationale': None, 'self_reported_confidence': None,
                'candidate_interpretations': [], 'alternative_interpretations': []}
-        if status == 'ok':
+        out['warnings'] = [w for v in values for w in v.get('warnings',[]) if w.get('member_key') in (None,member.key)]
+        local = values[0].get('tasks',{}).get(member.key,{}) if values and query.task_execution == 'combined' else values[0] if values else {}
+        if local.get('empty_target'):
+            out.update({k:v for k,v in local.items() if k!='warnings'},attempts=0,request_ids=[],error=None)
+            out['warnings'].extend(local.get('warnings',[]))
+        elif status == 'ok':
             if query.task_execution == 'combined':
                 out.update(values[0]['tasks'][member.key])
             elif query.strategy != 'binary':
@@ -272,7 +305,8 @@ def aggregate(db, job, snapshot, row_no, categories):
         return None
     members = task_results(db, job['id'], row_no, snapshot)
     statuses = {v['status'] for v in members.values()}
-    status = 'ok' if statuses == {'ok'} else 'fallback' if statuses <= {'ok', 'fallback'} else 'failed'
+    active = statuses - {'not_applicable'}
+    status = 'not_applicable' if not active else 'ok' if active == {'ok'} else 'fallback' if active <= {'ok', 'fallback'} else 'failed'
     out = dict(labels=[], rationale=None, status=status, error=None, raw=None, attempts=sum(r['attempts'] for r in rows),
                seconds=0, prompt_tokens=0, completion_tokens=0, evidence=[], thinking=None, attempt_outputs=[],
                candidate_interpretations=[], alternative_interpretations=[], self_reported_confidence=None)

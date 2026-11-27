@@ -140,7 +140,7 @@ def test_multilabel_registration_and_no_gold_leak(client, monkeypatch):
 
 
 
-@pytest.mark.parametrize('content', [b'doc_id,text,gold_label\n1,x,A\n1,y,B\n', b'doc_id,text,gold_label\n,x,A\n', b'doc_id,text,gold_label\n1,,A\n', b'doc_id,text,gold_label\n1,x,A||B\n', b'doc_id,text,gold_label\n1,x,A|A\n'])
+@pytest.mark.parametrize('content', [b'doc_id,text,gold_label\n1,x,A\n1,y,B\n', b'doc_id,text,gold_label\n,x,A\n', b'doc_id,text,gold_label\n1,x,A||B\n', b'doc_id,text,gold_label\n1,x,A|A\n'])
 def test_bad_gold_rejected_atomically(client, content):
     did = client.post('/api/datasets', content=content).json()['id']
     tick()

@@ -6,7 +6,7 @@ import statistics
 from collections import OrderedDict
 
 RUNTIME_FIELDS = ('active_seconds','elapsed_seconds','documents_per_second','successful_documents_per_second','mean_document_seconds','completion_tokens_per_second')
-COUNT_FIELDS = ('n','gold_n','valid_n','prediction_n','fallback_n','failed_n','unprocessed_n','coverage','output_coverage','accuracy_all','requests','prompt_tokens','completion_tokens','done','failed','fallback_count','total')
+COUNT_FIELDS = ('n','gold_n','applicable_n','not_applicable_n','policy_assigned_n','valid_n','prediction_n','fallback_n','failed_n','unprocessed_n','coverage','output_coverage','accuracy_all','requests','prompt_tokens','completion_tokens','done','failed','fallback_count','total')
 
 
 def experiment_key(snapshot):

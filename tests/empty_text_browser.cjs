@@ -1,0 +1,55 @@
+// Uses diagnostics_server.py's isolated application and mock provider.
+(async()=>{
+ const assert=require('node:assert/strict'),fs=require('fs'),path=require('path');
+ const browser=await require('playwright').chromium.launch({headless:true,...(process.env.CCA_LAB_BROWSER_CHANNEL?{channel:process.env.CCA_LAB_BROWSER_CHANNEL}:{})});
+ try{
+  const page=await browser.newPage({viewport:{width:1440,height:1100}}),errors=[];
+  page.on('pageerror',e=>errors.push(e.message));page.on('response',r=>{if(r.status()>=500)errors.push(r.status()+' '+r.url());});
+  const url=process.env.CCA_LAB_TEST_URL||'http://127.0.0.1:8101';
+  await require('./browser_auth.cjs')(page,url);
+  const post=async(p,data)=>{const r=await page.request.post(url+'/api'+p,{data});assert.ok(r.ok(),await r.text());return r.json();};
+  const poll=async fn=>{for(let i=0;i<150;i++){if(await fn())return;await new Promise(r=>setTimeout(r,100));}throw Error('Timed out');};
+  const book=JSON.parse(fs.readFileSync(path.join(__dirname,'../examples/task.cca.json'),'utf8'));
+  book.title='Empty target browser';book.task.categories=[{id:'A',label:'Alpha',definition:'First'},{id:'B',label:'Beta',definition:'Second'}];book.examples=[];
+  const task=await post('/tasks',{codebook:book});
+  await page.goto(url+'/#tasks');await page.locator(`[data-action=edit-task][data-id="${task.id}"]`).click();
+  assert.equal(await page.locator('[name=empty_text_mode]').inputValue(),'no_label');
+  assert.equal(await page.locator('#empty-text-label-field').isHidden(),true);
+  await page.locator('[name=empty_text_mode]').selectOption('default_label');
+  assert.equal(await page.locator('#empty-text-label-field').isVisible(),true);
+  await page.locator('[name=empty_text_label]').selectOption('B');
+  await page.locator('#editor-form button[type=submit]').click();await page.locator('#editor').waitFor({state:'hidden'});
+  let saved=(await page.request.get(url+'/api/tasks').then(r=>r.json())).find(t=>t.id===task.id);
+  assert.deepEqual(saved.spec.empty_text,{mode:'default_label',label:'B'});
+  await page.locator(`[data-action=edit-task][data-id="${task.id}"]`).click();
+  assert.equal(await page.locator('[name=empty_text_label]').inputValue(),'B');
+  await page.locator('[name=empty_text_mode]').selectOption('not_applicable');
+  await page.locator('#editor-form button[type=submit]').click();await page.locator('#editor').waitFor({state:'hidden'});
+  saved=(await page.request.get(url+'/api/tasks').then(r=>r.json())).find(t=>t.id===task.id);
+  assert.deepEqual(saved.spec.empty_text,{mode:'not_applicable',label:null});assert.deepEqual(saved.spec.codebook,book);
+  const composite=await post('/tasks',{composite:{title:'Incomplete browser tuple',members:[{key:'head',task_id:task.id},{key:'tail',task_id:task.id}]}});
+  const dataset=await page.request.post(url+'/api/datasets?filename=empty-browser.csv',{data:'doc_id,head,tail,context,head_gold,tail_gold\n1,Head,,,A,NA\n2,,Tail,,NA,A\n3,,,,NA,NA\n'}).then(r=>r.json());
+  await poll(async()=>(await page.request.get(url+'/api/datasets').then(r=>r.json())).find(d=>d.id===dataset.id)?.status==='ready');
+  const profile=await post('/profiles',{name:'Empty browser mock',provider:'mock'});
+  const members=Object.fromEntries(['head','tail'].map(key=>[key,{text_column:key,context_column:'context',gold_column:key+'_gold',mode:'single'}]));
+  const gold=await post('/gold-sets',{name:'Incomplete browser gold',dataset_id:dataset.id,members});
+  const evaluation=await post('/evaluations',{name:'Incomplete browser evaluation',task_id:composite.id,gold_id:gold.id,variants:[{name:'Combined',profile_id:profile.id,query:{model:'mock',task_execution:'combined',batch_size:2,use_context:true}}]});
+  await poll(async()=>(await page.request.get(url+'/api/evaluations/'+evaluation.id).then(r=>r.json())).report_ready);
+  await page.goto(url+'/#evaluations');await page.locator(`[data-action=evaluation-detail][data-id="${evaluation.id}"]`).click();
+  await page.locator('[name=eval_member]').waitFor();
+  assert.match(await page.locator('#evaluation-live').innerText(),/0 Errors/);
+  assert.match(await page.locator('#evaluation-live .diagnostics').innerText(),/items/);
+  await page.locator('[name=eval_member]').selectOption('tail');
+  await page.waitForFunction(()=>evaluationReport?.selected_member==='tail');
+  assert.match(await page.locator('#evaluation-summary').innerText(),/N\/A targets/);
+  await page.locator('summary',{hasText:'Gold labels and stored predictions',exact:true}).click();
+  await page.locator('[data-action=evaluation-predictions-first]').click();
+  await page.locator('#evaluation-predictions table').waitFor();
+  assert.match(await page.locator('#evaluation-predictions').innerText(),/N\/A \(task policy\)/);
+  const info=await page.request.get(url+'/api/evaluations/'+evaluation.id).then(r=>r.json());
+  await page.locator(`[data-action=workflow-reuse][data-id="${info.runs[0].id}"]`).click();
+  assert.equal(await page.locator('[name=config_context_window]').inputValue(),'32768');
+  assert.deepEqual(errors,[]);
+  console.log('PASS: task empty-text policies, category selection, N/A reports, incomplete tuples, warnings and context default');
+ }finally{await browser.close();}
+})().catch(error=>{console.error(error);process.exit(1);});

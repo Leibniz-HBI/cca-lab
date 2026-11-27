@@ -27,7 +27,7 @@ def response(query=None,provider='ollama',prompt=8165,generated=27,content='',re
 @pytest.mark.parametrize('provider',['ollama','openai'])
 @pytest.mark.parametrize('budget',[8192,16384,32768])
 def test_under_budget_length_stop_is_not_output_exhaustion(provider,budget):
-    query=Query(model='test',max_tokens=budget)
+    query=Query(model='test',max_tokens=budget,context_window=None)
     out=response(query,provider)
     assert out['context_limit_reached'] and not out['output_limit_reached']
     assert out['limit_kind']=='context_suspected' and out['pause_recommended']
@@ -102,7 +102,7 @@ def test_prompt_checks_include_codebooks_examples_schema_and_all_messages():
     for i in range(62):
         messages.extend([{'role':'user','content':'Example '*20},{'role':'assistant','content':dumps({'member':'test','labels':['A']})}])
     messages.append({'role':'user','content':'Target'})
-    diagnostics=prompt_diagnostics({'messages':messages},Query(model='test'),'ollama')
+    diagnostics=prompt_diagnostics({'messages':messages},Query(model='test',context_window=None),'ollama')
     assert diagnostics['prompt']['message_count']==126 and diagnostics['prompt']['reference_examples']==62
     assert {w['code'] for w in diagnostics['warnings']}=={'unknown_context_capacity','many_reference_examples'}
     diagnostics=prompt_diagnostics({'messages':messages},Query(model='test',context_window=8192,max_tokens=4096),'ollama')
@@ -169,7 +169,7 @@ def test_historical_logs_show_context_ceiling_without_mutation(client):
 
 
 def test_compact_preflight_warns_on_long_codebooks_without_calling_model(client,monkeypatch):
-    dataset,task,profile,_,query=setup(client)
+    dataset,task,profile,_,query=setup(client,{'context_window':None})
     spec=json.loads(json.dumps(BOOK));spec['codebook']['task']['instructions']='Long coding instructions. '*3000
     task=client.post('/api/tasks',json=spec).json()['id']
     def no_call(*args,**kwargs):raise AssertionError('Preflight must never call a model')

@@ -8,6 +8,7 @@ from .db import dumps
 from .models import Task, Query, Profile, CompositeTask
 from .jobs import resolved_task
 from .llm import system_prompt, request_body, output_schema, selected_examples, parse_result, mock_response, headers
+from .empty_text import text_value
 
 PROTOCOL = 'experiment-v3'
 
@@ -29,13 +30,12 @@ def prepare_item(row_no, data, snapshot):
         from .composite import prepare
         return prepare(row_no, data, snapshot)
     q = Query(**snapshot['query'])
-    text = data.get(snapshot['text_column'])
-    if not isinstance(text,str) or not text.strip(): raise ValueError('Empty text')
+    text = text_value(data.get(snapshot['text_column']))
     item = {'id':str(row_no)}
     if q.use_context:
         column = snapshot.get('context_column')
-        if not column or column not in data: raise ValueError('Missing mapped context column')
-        context = data[column] or ''
+        if not column: raise ValueError('Missing mapped context column')
+        context = text_value(data.get(column))
         if len(context)>q.max_context_chars:
             if q.overlong=='error': raise ValueError('Context exceeds max_context_chars')
             context=context[:q.max_context_chars]
@@ -130,7 +130,7 @@ def perform(profile, query, task, items, path, body, client):
             if isinstance(task, CompositeTask):
                 out['content']=dumps({'results':[{'id':i['id'],'tasks':{
                     m.key:mock_response(resolved_task(m.task,query),i['inputs'][m.key],[m.task.categories[0].id],
-                        'Demo: first category; no semantic classification.',.5) for m in task.composite.members}} for i in items]})
+                        'Demo: first category; no semantic classification.',.5) for m in task.composite.members if i['inputs'][m.key].strip()}} for i in items]})
             else:
                 out['content']=dumps({'results':[{'id':i['id'],**mock_response(task,i['text'],[task.categories[0].id],'Demo: first category; no semantic classification.',.5)} for i in items]})
         else:
@@ -187,6 +187,11 @@ def perform(profile, query, task, items, path, body, client):
                 results[key]={'status':'ok',**parsed_item}
             except (ValueError,TypeError) as exc:results[key]={'status':'pending','error':str(exc),'error_type':'invalid_result'}
         out['results']=results
+        for result in results.values():
+            members = result.get('tasks', {})
+            for key, value in (members.items() if members else [(None, result)]):
+                for diagnostic in value.get('warnings', []):
+                    out['warnings'].append({**diagnostic, **({'member_key': key, 'message': f"Member '{key}': " + diagnostic['message']} if key else {})})
     except httpx.HTTPStatusError as exc:
         code=exc.response.status_code
         diagnostic=http_diagnostic(exc.response)
@@ -218,7 +223,8 @@ def perform(profile, query, task, items, path, body, client):
             out['warnings'].append(warning('output_retry_context_bound','The configured context window leaves no room to increase the output allowance. Increase Model context window or shorten the request before resuming.','error'))
         runtime_code=out['error_type'] or 'result_validation_failed'
         if not out.get('context_limit_reached') and not out.get('output_limit_reached') and not any(w['code']==runtime_code for w in out['warnings']):
+            details = list(dict.fromkeys(r['error'] for r in out['results'].values() if r.get('error')))[:3]
             out['warnings'].append(warning(out['error_type'] or 'result_validation_failed',
-                out['error'] or f'{out["invalid_results"]} of {len(items)} results failed schema, category or evidence validation. Inspect the request log; failed results are not empty label sets.'))
+                out['error'] or f'{out["invalid_results"]} of {len(items)} results failed schema, category or evidence validation: '+ '; '.join(details)+'. Inspect the request log; failed results are not empty label sets.'))
     out['seconds']=time.monotonic()-started
     return out

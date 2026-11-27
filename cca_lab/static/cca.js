@@ -62,6 +62,7 @@ taskEditor=function(id,seedSpec=null){
  openEditor(existing?'Edit task':'Create task',
  '<section class="cca-section"><h3>Codebook identity</h3>'+ccaField('Title','title',c.title,'text',true)+ccaArea('Description','description',c.description,true)+'<div class="grid">'+ccaField('Stable codebook ID','codebook_id',c.id,'text',true)+ccaField('Codebook version','codebook_version',c.version,'text',true)+'</div><p class="small">CCA Schema 0.1 · Codebook version is independent of the automatic CCA-Lab revision.</p><details><summary>Language, provenance and references</summary>'+ccaField('Language (optional, e.g. en or de)','language',c.language||'')+listItems('authors',c.authors||[],'Authors')+listItems('maintainers',c.maintainers||[],'Maintainers')+'<div class="grid">'+ccaField('Created date','created_at',c.created_at||'','date')+ccaField('Modified date','modified_at',c.modified_at||'','date')+'</div><div class="section-title"><strong>References</strong><button type="button" data-action="cca-add-reference">+ Reference</button></div><div id="cca-references">'+(c.references||[]).map(referenceHTML).join('')+'</div></details></section>'+
  '<section class="cca-section"><h3>Coding instructions</h3>'+ccaArea('General coding instructions','instructions',task.instructions,true)+'<div class="grid">'+ccaField('Unit of analysis','unit_of_analysis',task.unit_of_analysis,'text',true)+select('Classification mode','classification_mode',option('single_label','Single label',task.classification_mode)+option('multi_label','Multi-label',task.classification_mode))+'</div>'+ccaArea('Permitted additional context (optional)','context',task.context||'')+'</section>'+
+ '<section class="cca-section"><h3>Unavailable target text</h3>'+select('When target text is empty','empty_text_mode',option('no_label','No labels ([])',t?.empty_text?.mode||'no_label')+option('not_applicable','Not applicable (N/A, outside the label set)',t?.empty_text?.mode)+option('default_label','Assign a category',t?.empty_text?.mode))+'<label id="empty-text-label-field">Empty-target category<select name="empty_text_label" data-selected="'+esc(t?.empty_text?.label||'')+'"></select></label><p class="small">Blank, whitespace-only and null targets produce warnings, with this result assigned locally. Other composite members continue. N/A is excluded from label scoring; no-label and category assignments are scored. Empty context means unavailable context. This CCA-Lab setting is saved with the task revision and task JSON, separately from the standard CCA codebook.</p></section>'+
  '<section class="cca-section"><div class="section-title"><h3>Categories</h3><button type="button" data-action="add-category">+ Category</button></div><p class="small">Predictions use category IDs. Define an explicit category for “none applicable” if your codebook requires it.</p><div id="categories">'+task.categories.map(categoryHTML).join('')+'</div></section>'+
  '<section class="cca-section"><div class="section-title"><h3>Examples</h3><button type="button" data-action="cca-add-example">+ Example</button></div><div id="cca-examples">'+(c.examples||[]).map(exampleHTML).join('')+'</div></section>'+
  '<details class="cca-section"><summary>Prompt preview</summary><div class="grid"><label>Preview provider<select name="preview_provider"><option value="openai">OpenAI-compatible</option><option value="ollama">Ollama</option></select></label><label>Output format<select name="preview_mode"><option value="json_schema">Native JSON Schema</option><option value="json_object">JSON object</option><option value="none">Prompt only</option></select></label></div><button type="button" data-action="prompt-preview">Generate preview</button><div id="prompt-preview" hidden></div></details>','task',id);
@@ -79,7 +80,18 @@ function syncCategoryChoices(){
   el.innerHTML=categories.map(c=>'<option value="'+esc(c.id)+'" '+(selected.includes(c.id)?'selected':'')+'>'+esc(c.id+' · '+c.label)+'</option>').join('')+selected.filter(id=>!ids.has(id)).map(id=>'<option selected value="'+esc(id)+'">'+esc(id+' (missing category)')+'</option>').join('');
   el.size=Math.max(2,Math.min(6,el.options.length));
  });
+ const emptyLabel=$('[name=empty_text_label]');
+ if(emptyLabel){
+  const selected=emptyLabel.dataset.selected??emptyLabel.value;delete emptyLabel.dataset.selected;
+  emptyLabel.innerHTML=option('','Choose a category',selected)+categories.map(c=>option(c.id,c.id+' · '+c.label,selected)).join('');
+  if(selected&&!categories.some(c=>c.id===selected))emptyLabel.insertAdjacentHTML('beforeend',option(selected,selected+' (missing category)',selected));
+  updateEmptyTextPolicy();
+ }
 
+}
+function updateEmptyTextPolicy(){
+ const enabled=$('[name=empty_text_mode]').value==='default_label';
+ $('#empty-text-label-field').hidden=!enabled;$('[name=empty_text_label]').required=enabled;
 }
 function indexCCAFields(){
  const set=(el,path)=>{if(el)el.dataset.ccaPath=path;};
@@ -119,7 +131,9 @@ readTask=function(){
  if(examples.length||'examples' in original)c.examples=examples;
  const references=[...document.querySelectorAll('.cca-reference')].map(el=>{const out={citation:el.querySelector('[name=citation]').value},doi=el.querySelector('[name=doi]').value;if(doi)out.doi=doi;return out;});
  if(references.length||'references' in original)c.references=references;
- return {codebook:c};
+ const mode=value('empty_text_mode'),label=value('empty_text_label');
+ if(mode==='default_label'&&!label)throw Error('Empty target text: choose an existing category for the default label.');
+ return {codebook:c,empty_text:{mode,label:mode==='default_label'?label:null}};
 };
 function showCCAErrors(error){
  document.querySelectorAll('.cca-field-error').forEach(el=>el.remove());
@@ -149,7 +163,7 @@ document.addEventListener('click',e=>{
  if(['add-category','remove-category','cca-add-example'].includes(a))syncCategoryChoices();
  indexCCAFields();
 });
-document.addEventListener('change',e=>{if(edit?.kind==='task'&&['cat-id','cat-label'].includes(e.target.name))syncCategoryChoices();});
+document.addEventListener('change',e=>{if(edit?.kind==='task'&&['cat-id','cat-label'].includes(e.target.name))syncCategoryChoices();if(edit?.kind==='task'&&e.target.name==='empty_text_mode')updateEmptyTextPolicy();});
 document.addEventListener('invalid',e=>{
  for(let p=e.target.parentElement;p;p=p.parentElement)if(p.tagName==='DETAILS')p.open=true;
 },true);

@@ -30,7 +30,8 @@ snapshots in this shape:
     "examples": [
       {"text": "Excellent!", "labels": ["POS"], "explanation": "Explicit positive evaluation."}
     ]
-  }
+  },
+  "empty_text": {"mode": "no_label", "label": null}
 }
 ```
 
@@ -38,6 +39,10 @@ There is no separate original-source copy or parallel editable task definition.
 Runtime accessors read the codebook directly. Standard category names and criteria
 appear in prompts, but outputs, gold assignments, evidence labels, fallbacks and
 metrics reference category IDs.
+The `empty_text` policy is CCA-Lab metadata, separate from the standard codebook.
+It is pinned with the task revision and can assign no labels, N/A, or an existing
+category when a target is unavailable. Empty targets and context raise warnings;
+available composite members continue. See [empty-text handling](RUNTIME_DIAGNOSTICS.md#empty-targets-and-context).
 
 ## Editor
 
@@ -69,13 +74,13 @@ a new codebook ID.
 
 ## Interchange and API
 
-- POST /api/tasks: accepts {codebook}.
+- POST /api/tasks: accepts {codebook, empty_text?}. The optional CCA-Lab empty-text policy uses mode `no_label` (default), `not_applicable`, or `default_label` with an existing category ID in `label`.
 - PUT /api/tasks/{id}?revision=N: same representation, optimistic revision check.
 - POST /api/tasks/preview: same representation; validates and generates messages.
-- POST /api/tasks/import-cca: accepts a bare CCA JSON codebook, creating a new codebook-only task.
+- POST /api/tasks/import-cca: accepts a bare CCA JSON codebook, creating a task with the default empty-text policy. Review that policy in the task editor.
 - GET /api/tasks/{id}/export-cca: exports exactly the current codebook.
 - "CCA JSON ↓" downloads only the standard codebook.
-- "CCA-Lab task JSON ↓" downloads the native {codebook} wrapper.
+- "CCA-Lab task JSON ↓" downloads the native {codebook, empty_text} wrapper, retaining the empty-text policy.
 
 CCA import accepts UTF-8/BOM, rejects duplicate keys and limits uploads to 5 MiB.
 Schema-allowed values are not trimmed, renamed or silently truncated.

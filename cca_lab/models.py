@@ -35,10 +35,25 @@ class ExecutionOptions(StrictModel):
     default_label: str | None = None
 
 
+class EmptyTextPolicy(StrictModel):
+    mode: Literal['no_label', 'not_applicable', 'default_label'] = 'no_label'
+    label: str | None = None
+
+
 class Task(StrictModel):
     """CCA is the sole coding instrument; execution options are not CCA fields."""
     codebook: dict
+    empty_text: EmptyTextPolicy = Field(default_factory=EmptyTextPolicy)
     _execution: ExecutionOptions = PrivateAttr(default_factory=ExecutionOptions)
+
+    @model_validator(mode='after')
+    def empty_text_policy(self):
+        if self.empty_text.mode == 'default_label':
+            if self.empty_text.label not in {c.id for c in self.categories}:
+                raise ValueError('Empty target text: choose an existing category ID for the default label.')
+        elif self.empty_text.label is not None:
+            raise ValueError('An empty-text default label is only used with the default_label policy.')
+        return self
 
     @field_validator("codebook")
     @classmethod
@@ -79,13 +94,13 @@ class Task(StrictModel):
     def default_label(self): return self._execution.default_label
 
 
-def validate_labels(labels, task):
+def validate_labels(labels, task, allow_empty=False):
     if not isinstance(labels, list) or any(not isinstance(x, str) for x in labels):
         raise ValueError("labels must be a list of strings")
     allowed = {c.id for c in task.categories}
     if any(x not in allowed for x in labels) or len(labels) != len(set(labels)):
         raise ValueError("Unknown or duplicate labels")
-    if task.mode == "single" and len(labels) != 1:
+    if task.mode == "single" and len(labels) != 1 and not (allow_empty and not labels):
         raise ValueError("Single-label tasks require exactly one label")
 
 
@@ -124,7 +139,7 @@ class Query(StrictModel):
     temperature: float = Field(default=0, ge=0, le=2)
     top_p: float = Field(default=1, gt=0, le=1)
     max_tokens: int = Field(default=8192, ge=16, le=32768)
-    context_window: int | None = Field(default=None, ge=128, le=2097152)
+    context_window: int | None = Field(default=32768, ge=128, le=2097152)
     seed: int | None = Field(default=9721, ge=-(2**63), le=2**63-1)
     structured_output: Literal["json_schema", "json_object", "none"] = "json_schema"
     extra_body: dict = Field(default_factory=dict)

@@ -10,6 +10,9 @@ capacity; limiting target-text characters does not limit the complete prompt.
 `default` (blank also means server default). It is independent of **Maximum output
 tokens**. Each context value creates an experiment variant and is retained in
 immutable snapshots, seed grouping, configuration reuse and report metadata.
+New configurations default to **32768** tokens. Existing saved configurations and
+job snapshots retain their recorded settings; regenerate configurations and start
+a new run to change them.
 
 - Ollama receives the configured value as `options.num_ctx`; the output allowance
   remains `options.num_predict`.
@@ -21,6 +24,45 @@ immutable snapshots, seed grouping, configuration reuse and report metadata.
   are created.
 - Larger contexts require more model-server memory. The setting does not verify
   hardware capacity or override a provider's unsupported model limits.
+
+## Empty targets and context
+
+Blank, whitespace-only and null target/context cells are warnings. In the ordinary
+task editor, **When target text is empty** selects one of three local outcomes:
+
+- **No labels (`[]`)**, the default, including the explicit empty-target exception
+  for single-label instruments.
+- **Not applicable**, with `status: not_applicable` and null labels. N/A is outside
+  the codebook vocabulary and is excluded from scoring and coverage denominators.
+- **Assign a category**, selecting an existing category ID. This is an intentional
+  task policy assignment, not a failed model response or execution fallback.
+
+These settings are stored as CCA-Lab task metadata (`empty_text`), pinned with the
+task revision, and included in task JSON and job snapshots. Standard CCA exports
+contain the unchanged codebook. To update a composite, save the ordinary task,
+select **Use latest revision** for that member and save the composite.
+
+Empty targets consume no API attempts, retries or model confidence. Available
+members still run, including combined prompts with incomplete tuples. Combined
+responses request only nonempty members; local outcomes are merged into the saved
+task results. Fixed empty-target decisions are supplied in the prompt so that
+documented label dependencies can still use them; the model cannot override them.
+All-empty items need no API call. Empty mapped context means no
+context is available. Invalid column selections and overlong-input limits remain
+configuration/input errors.
+
+Gold registration accepts incomplete tuples. For an empty target, a blank gold
+cell records no labels, and `NA`/`N/A` records unavailable gold, which requires the
+task's N/A policy when evaluating. Nonempty target gold validation is unchanged.
+Overall composite scoring uses the applicable members; items with no applicable
+members are excluded. Reports expose applicable, N/A and policy-assignment counts.
+
+Evidence still has to resolve to a span of the respective target. Common quote
+escaping, apostrophe, dash and whitespace changes can be aligned only when the
+normalized match is unique. Saved evidence contains the exact source quote and
+offsets, retains the original generated quote, and raises a visible normalization
+warning. Paraphrases, ambiguous matches and quotes from sibling targets remain
+validation errors; the run warning names the member and concrete validation issue.
 
 For the Grok composite failure pattern, begin with context `32768`, output `8192`,
 few-shot examples `0`, batch size `1`, and low concurrency for a small diagnostic

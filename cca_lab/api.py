@@ -400,6 +400,9 @@ def result_row(row):
             from .composite import task_results
             row['task_results']=task_results(db,row['job_id'],row['row_no'],snapshot)
         else:row['task_results']={}
+    row['warnings']=[w for part in row['component_results'] for w in part.get('warnings',[])]
+    local=next((p for p in row['component_results'] if p.get('empty_target')), {})
+    row.update(empty_target=bool(local),empty_text_policy=local.get('empty_text_policy'))
     row["source"] = json.loads(row.pop("data"))
     return row
 
@@ -423,7 +426,7 @@ def safe_cell(value):
     return value
 
 
-EXPORT_FIELDS = ["task_results", "component_results", "self_reported_confidence", "alternative_interpretations", "candidate_interpretations", "fallback_used", "error_count", "row_no", "labels", "rationale", "status", "error", "raw", "attempts", "seconds", "prompt_tokens", "completion_tokens", "evidence", "thinking", "attempt_outputs"]
+EXPORT_FIELDS = ["task_results", "component_results", "warnings", "empty_target", "empty_text_policy", "self_reported_confidence", "alternative_interpretations", "candidate_interpretations", "fallback_used", "error_count", "row_no", "labels", "rationale", "status", "error", "raw", "attempts", "seconds", "prompt_tokens", "completion_tokens", "evidence", "thinking", "attempt_outputs"]
 
 
 @app.get("/api/jobs/{id}/export")
@@ -477,7 +480,7 @@ def export(id: str, format: Literal["csv", "jsonl", "parquet"] = "csv"):
     fd, path = tempfile.mkstemp(suffix=".parquet", dir=root())
     os.close(fd)
     # Explicit schema also handles empty and all-null first row groups.
-    schema = pa.schema([(key, pa.bool_() if key == "classification.fallback_used" else pa.int64() if key.split(".")[-1] in ("error_count", "row_no", "attempts", "prompt_tokens", "completion_tokens") and key.startswith("classification.") else pa.float64() if key in ("classification.seconds", "classification.self_reported_confidence") else pa.string()) for key in fields])
+    schema = pa.schema([(key, pa.bool_() if key in ("classification.fallback_used","classification.empty_target") else pa.int64() if key.split(".")[-1] in ("error_count", "row_no", "attempts", "prompt_tokens", "completion_tokens") and key.startswith("classification.") else pa.float64() if key in ("classification.seconds", "classification.self_reported_confidence") else pa.string()) for key in fields])
     try:
         with pq.ParquetWriter(path, schema, compression="zstd") as writer:
             batch = []
@@ -581,6 +584,13 @@ def experiment_preview(spec: ExperimentPreview, preflight: bool=False):
             warnings['preflight_sample_limit']=warning('preflight_sample_limit',f'Checked the first {maximum} of {len(decisions)} member/category request types. Other request types may need more context.')
         diagnostic['warnings']=list(warnings.values())
     diagnostic.update(checked_request_types=checked,sample_rows=len(items))
+    from .empty_text import input_warnings
+    input_notes={}
+    for sample in items:
+        for note in input_warnings(sample,preview_task):
+            key=(note['code'],note.get('member_key'))
+            input_notes.setdefault(key,{**note,'occurrences':0,'scope':'items'})['occurrences']+=1
+    diagnostic['warnings'].extend(input_notes.values())
     return {'prompt_protocol':snapshot['prompt_protocol'],'path':path,**({} if preflight else {'request':body}),
             'diagnostics':diagnostic,'note':'Compiled sampled dataset rows without calling a model. Token estimates are approximate; longer records and server-specific tokenization may differ.'}
 

@@ -39,7 +39,7 @@ def test_missing_content_without_truncation_is_not_budget_error():
 
 @pytest.mark.parametrize('provider',['mock','ollama'])
 def test_retry_budget_doubles_per_component_and_is_logged(client,monkeypatch,provider):
-    dataset,task,profile,_,query=setup(client,{'max_tokens':32768,'retries':2,'concurrency':1})
+    dataset,task,profile,_,query=setup(client,{'max_tokens':32768,'context_window':None,'retries':2,'concurrency':1})
     client.put('/api/profiles/'+profile,json={'name':'Test','provider':provider,'base_url':'http://test'})
     response=client.post('/api/jobs',json=dict(name='Budgets',dataset_id=dataset,task_id=task,profile_id=profile,text_column='text',query=query))
     assert response.status_code==201,response.text

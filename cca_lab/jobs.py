@@ -37,7 +37,7 @@ def snapshot_for(task_row, profile_row, query, text_column, context_column=None,
         raise ValueError("Map a context column before enabling context")
     from .thinking import thinking_body
     thinking_body(Profile.model_validate_json(profile_row["spec"]), task.thinking, query.extra_body)
-    return {"prompt_protocol": query.prompt_protocol, "task": {"codebook": task.codebook}, "task_id": task_row["id"], "task_revision": task_row["revision"],
+    return {"prompt_protocol": query.prompt_protocol, "task": task.model_dump(), "task_id": task_row["id"], "task_revision": task_row["revision"],
             "profile": json.loads(profile_row["spec"]), "query": query.model_dump(), "text_column": text_column, "context_column": context_column,
             "framework_version": __version__}
 

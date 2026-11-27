@@ -82,7 +82,7 @@ def test_binary_batch_context_metrics_exports(client):
     e=create_eval(client,t,p,g,q);report=finish(client,e['id']);job=client.get('/api/jobs/'+e['job_ids'][0]).json()
     assert job['requests']==4 and job['done']==3 and job['failed']==0
     assert job['query_count']['planned']==4 and job['snapshot']['query']['seed']==9721
-    assert set(job['snapshot']['task'])=={'codebook'}
+    assert set(job['snapshot']['task'])=={'codebook','empty_text'}
     rows=client.get('/api/jobs/'+job['id']+'/results').json()
     assert rows[0]['labels']==['A','B'] and len(rows[0]['component_results'])==2
     assert rows[0]['self_reported_confidence'] is None

@@ -34,7 +34,7 @@ def metric_rows(report,scope,classes=False,individual=False):
                 base[k]=v
                 if not individual and run.get('expected_runs',1)>1:
                     base[k+'_sd']=sd.get(k);base[k+'_runs']=counts.get(k)
-        add({k:run.get(k) for k in ('n','gold_n','valid_n','fallback_n','failed_n','unprocessed_n','coverage','output_coverage','accuracy_all')},run.get('std',{}),run.get('sample_n',{}))
+        add({k:run.get(k) for k in ('n','gold_n','applicable_n','not_applicable_n','policy_assigned_n','valid_n','fallback_n','failed_n','unprocessed_n','coverage','output_coverage','accuracy_all')},run.get('std',{}),run.get('sample_n',{}))
         add(run.get('runtime',{}),run.get('std',{}).get('runtime',{}),run.get('sample_n',{}).get('runtime',{}))
         if classes:
             for row in run['per_class']:
