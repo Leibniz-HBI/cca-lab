@@ -175,6 +175,8 @@ def evaluation_info(db, row, detail=False):
         run['query'] = snapshot['query']
         if detail:
             run['snapshot'] = snapshot
+            from .diagnostics import job_diagnostics
+            run['diagnostics']=job_diagnostics(db,{**run,'snapshot':snapshot})
     statuses = [r['status'] for r in runs]
     ready = db.execute('SELECT report_json IS NOT NULL FROM evaluations WHERE id=?',(row['id'],)).fetchone()[0]
     if row['report_error']:
@@ -195,6 +197,7 @@ def evaluation_info(db, row, detail=False):
     from .jobs import request_counts
     counts=[request_counts(r['total'],{'query':r['query'],'task':row['task_snapshot']['task']}) for r in runs]
     row['query_count']={k:sum(c[k] for c in counts) for k in ('planned','maximum_attempts','decisions','documents','runs')}
+    if detail:row['diagnostics']={'warnings':[{**w,'run_name':r['name'],'job_id':r['id']} for r in runs for w in r.get('diagnostics',{}).get('warnings',[])]}
     return row
 
 

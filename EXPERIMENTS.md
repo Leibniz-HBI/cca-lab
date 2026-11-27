@@ -54,9 +54,9 @@ Prompt previews, request logs, snapshots and JSON result/error details share a v
 
 ## Automatic output-budget retries (0.14.2)
 
-If a response fails and the server reports a length stop (or token usage reaches the output budget), the next attempt doubles the current maximum output tokens. A thinking-only empty response without finish metadata is also treated as suspected exhaustion. Empty responses without such evidence receive an explicit missing-content error and ordinary retries. An already valid response is accepted even if the server reports a length stop.
+Output retries grow the allowance only when reported usage reaches the requested output budget. A length stop well below that allowance indicates a possible context/server limit; thinking-only output or missing usage leaves the cause uncertain. These cases receive specific diagnostics rather than blind output-budget increases. An already valid response is accepted even at a length stop, with any capacity warning retained.
 
-The configured maximum is the initial budget. Increases apply to unresolved document/category decisions; a retry batch uses the largest required budget among its items. Further truncations double it again; other failures retain the current budget. Retries remain bounded by the configured retry count, and provider context/output limits still apply. Every actual request records its token budget; output logs retain finish reasons and exhaustion flags. Pending budgets survive pause/restart, while the original job configuration remains unchanged.
+The configured maximum is the initial budget. Increases apply to unresolved document/category decisions; a retry batch uses the largest required budget among its items. Growth is capped by a known model context window minus reported prompt usage. Retries remain bounded by the configured retry count, and provider limits still apply. Actual budgets, stop reasons, warnings and limit classifications are logged. Pending budgets survive pause/restart, while the original configuration remains unchanged. Context/server configuration failures can trigger a protective pause instead of wasting retries. See [RUNTIME_DIAGNOSTICS.md](RUNTIME_DIAGNOSTICS.md) for controls, sampled capacity checks and monitoring.
 
 ## Runtime schema compatibility (0.14.3)
 

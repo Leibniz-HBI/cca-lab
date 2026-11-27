@@ -121,7 +121,10 @@ def compile_request(task, query, profile, items, category=''):
 
 
 def perform(profile, query, task, items, path, body, client):
+    from .diagnostics import prompt_diagnostics,length_diagnostics,next_output_budget,http_diagnostic,warning,token_count
     started=time.monotonic();out={'content':None,'thinking':None,'error':None,'prompt_tokens':0,'completion_tokens':0,'seconds':0,'finish_reason':None,'output_limit_reached':False,'max_tokens':query.max_tokens}
+    preflight=prompt_diagnostics(body,query,profile.provider)
+    out.update(prompt_stats=preflight['prompt'],warnings=preflight['warnings'],error_type=None,pause_recommended=False)
     try:
         if profile.provider=='mock':
             if isinstance(task, CompositeTask):
@@ -139,20 +142,30 @@ def perform(profile, query, task, items, path, body, client):
                 out['finish_reason']=data['choices'][0].get('finish_reason')
                 msg=data['choices'][0]['message'];usage=data.get('usage') or {};out['prompt_tokens']=usage.get('prompt_tokens') or 0;out['completion_tokens']=usage.get('completion_tokens') or 0
             out['content']=msg.get('content');out['thinking']=msg.get('reasoning') or msg.get('reasoning_content') or msg.get('thinking')
+        if any(type(out[k]) is not int or out[k]<0 for k in ('prompt_tokens','completion_tokens')):
+            out['warnings'].append(warning('invalid_token_usage','The provider returned invalid token counts. Capacity diagnosis is uncertain and missing/invalid counts are recorded as unavailable (0). Check server token reporting.'))
+            for field in ('prompt_tokens','completion_tokens'):out[field]=token_count(out[field])
         raw=out['content']
         if isinstance(raw,str):
             match=re.match(r'^\s*<think>(.*?)</think>\s*(.*)$',raw,re.DOTALL)
             if match:out['thinking']=out['thinking'] or match.group(1);raw=match.group(2)
-        out['output_limit_reached'] = (out['finish_reason'] in ('length','max_tokens')
-            or out['completion_tokens'] >= query.max_tokens
-            or (out['finish_reason'] is None and (raw is None or raw=='') and bool(out['thinking'])))
+        diagnostic=length_diagnostics(out,query)
+        out.update({k:v for k,v in diagnostic.items() if k!='warnings'})
+        out['warnings'].extend(diagnostic['warnings'])
+        limit_message=diagnostic['warnings'][0]['message'] if diagnostic['warnings'] else None
         if raw is None or not isinstance(raw,str) or not raw.strip():
-            raise ValueError('Output token budget exhausted before a JSON response was produced' if out['output_limit_reached'] else 'No JSON response content returned by model')
+            out['error_type']='context_limit' if out['context_limit_reached'] else 'output_budget' if out['output_limit_reached'] else 'empty_response'
+            raise ValueError(limit_message if out['context_limit_reached'] else 'Output token budget exhausted before a JSON response was produced' if out['output_limit_reached'] else 'No JSON response content returned by model. '+(limit_message or 'Check model compatibility, thinking settings and available context/output capacity.'))
         try:
             parsed=json.loads(raw)
         except json.JSONDecodeError as exc:
+            if out['context_limit_reached']:
+                out['error_type']='context_limit'
+                raise ValueError(limit_message) from exc
             if out['output_limit_reached']:
+                out['error_type']='output_budget'
                 raise ValueError('Output token budget exhausted before a complete JSON response was produced') from exc
+            out['error_type']='invalid_json'
             raise
         if not isinstance(parsed,dict) or set(parsed)!={'results'} or not isinstance(parsed['results'],list): raise ValueError('Expected results array')
         wanted={i['id']:i for i in items};seen={};duplicates=set()
@@ -172,15 +185,40 @@ def perform(profile, query, task, items, path, body, client):
                 else:
                     parsed_item = parse_result(dumps(obj),task,item['text'])
                 results[key]={'status':'ok',**parsed_item}
-            except (ValueError,TypeError) as exc:results[key]={'status':'pending','error':str(exc)}
+            except (ValueError,TypeError) as exc:results[key]={'status':'pending','error':str(exc),'error_type':'invalid_result'}
         out['results']=results
     except httpx.HTTPStatusError as exc:
         code=exc.response.status_code
-        out['error']=f'HTTP {code}'
+        diagnostic=http_diagnostic(exc.response)
+        transient={408:'HTTP 408: the model server timed out. Check server load and request capacity.',
+                   429:'HTTP 429: the model server rate-limited the request. Reduce concurrency or check the server quota.',
+                   502:'HTTP 502: the model server or gateway is unavailable. Check the endpoint and server health.',
+                   503:'HTTP 503: the model server is unavailable or overloaded. Check server health and request concurrency.',
+                   504:'HTTP 504: the model gateway timed out. Check server load and gateway timeout settings.'}
+        out['error']=diagnostic['message'] if diagnostic else transient.get(code,f'HTTP {code}')
+        out['error_type']=diagnostic['code'] if diagnostic else 'provider_http_error'
+        if diagnostic:out['warnings'].append(diagnostic)
+        out['pause_recommended']=bool(diagnostic)
         status='pending' if code in (408,429) or code>=500 else 'failed'
         out['results']={i['id']:{'status':status,'error':out['error']} for i in items}
+    except httpx.TimeoutException:
+        out['error_type']='request_timeout'
+        out['error']='The model request timed out. Check server load, connection timeout, context size and request concurrency.'
+        out['results']={i['id']:{'status':'pending','error':out['error']} for i in items}
     except Exception as exc:
+        out['error_type']=out['error_type'] or 'invalid_response'
         out['error']=f'{type(exc).__name__}: {exc}'[:2000]
         out['results']={i['id']:{'status':'pending','error':out['error']} for i in items}
+    out['valid_results']=sum(r['status']=='ok' for r in out['results'].values())
+    out['invalid_results']=len(items)-out['valid_results']
+    if out['invalid_results']:
+        out['pause_recommended'] |= out.get('context_limit_reached',False)
+        if out.get('output_limit_reached') and next_output_budget(query,out)<=query.max_tokens:
+            out['pause_recommended']=True
+            out['warnings'].append(warning('output_retry_context_bound','The configured context window leaves no room to increase the output allowance. Increase Model context window or shorten the request before resuming.','error'))
+        runtime_code=out['error_type'] or 'result_validation_failed'
+        if not out.get('context_limit_reached') and not out.get('output_limit_reached') and not any(w['code']==runtime_code for w in out['warnings']):
+            out['warnings'].append(warning(out['error_type'] or 'result_validation_failed',
+                out['error'] or f'{out["invalid_results"]} of {len(items)} results failed schema, category or evidence validation. Inspect the request log; failed results are not empty label sets.'))
     out['seconds']=time.monotonic()-started
     return out

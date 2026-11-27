@@ -47,6 +47,7 @@ def category_description(category):
 
 
 def selected_examples(task, query):
+    if query.examples_per_category==0:return []
     counts = {c.id: 0 for c in task.categories}
     result = []
     for ex in task.examples:
@@ -106,6 +107,7 @@ def request_body(query, profile, chat, schema):
             "stream": False, **thinking_body(profile, query.thinking, query.extra_body)}
     if profile.provider == "ollama":
         opts = {"temperature": query.temperature, "top_p": query.top_p, "num_predict": query.max_tokens}
+        if query.context_window is not None: opts['num_ctx'] = query.context_window
         if query.seed is not None: opts["seed"] = query.seed
         body["options"] = opts
         if query.structured_output != "none":

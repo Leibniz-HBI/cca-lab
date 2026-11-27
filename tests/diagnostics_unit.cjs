@@ -1,0 +1,25 @@
+const fs=require('fs'),vm=require('vm'),assert=require('node:assert/strict');
+const elements={};
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ctx=vm.createContext({document:{addEventListener(){}},$:(s)=>elements[s],edit:{kind:'prediction'},state:{},esc,num:String,assert});
+for(const f of ['repetitions.js','configurations.js'])vm.runInContext(fs.readFileSync('cca_lab/static/'+f,'utf8'),ctx);
+const app=fs.readFileSync('cca_lab/static/app.js','utf8');
+vm.runInContext(app.slice(app.indexOf('function renderDiagnostics('),app.indexOf('function renderErrorStatistics(')),ctx);
+for(const [key,value] of vm.runInContext('experimentFields.flatMap(x=>x[1].map(f=>[f[0],String(f[2])]))',ctx))elements['[name=config_'+key+']']={value};
+elements['[name=config_prompt_compiler]']={value:'roles'};
+vm.runInContext(`
+assert.equal(configurationValues().context_window[0],null);
+$('[name=config_context_window]').value='default,32768,65536';
+assert.equal(configurationValues().context_window.length,3);
+assert.equal(configurationValues().context_window[1],32768);
+assert.match(configurationProblems({context_window:8192,max_tokens:8192},[],{}).join(' '),/Leave capacity for codebooks/);
+assert.equal(configurationProblems({context_window:32768,max_tokens:8192},[],{}).length,0);
+$('[name=config_context_window]').value='8192,';assert.throws(configurationValues);
+$('[name=config_context_window]').value='0';assert.throws(configurationValues);
+const html=renderDiagnostics({warnings:[{code:'context',level:'error',run_name:'<script>run</script>',message:'<img src=x onerror=alert(1)> Context exhausted',occurrences:3}]});
+assert.ok(html.includes('role="alert"')&&html.includes('3 recent requests'));
+assert.ok(!html.includes('<img')&&!html.includes('<script>'));
+assert.ok(html.includes('&lt;img')&&html.includes('&lt;script&gt;'));
+assert.equal(renderDiagnostics({warnings:[]}), '');
+`,ctx);
+console.log('PASS: context variants, actionable capacity validation, and safe visible warnings');

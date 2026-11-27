@@ -1,0 +1,55 @@
+// Run against a local fixture Ollama server which reproduces the reported limit.
+(async()=>{
+ const fs=require('fs'),path=require('path'),assert=require('node:assert/strict');
+ const browser=await require('playwright').chromium.launch({headless:true,...(process.env.CCA_LAB_BROWSER_CHANNEL?{channel:process.env.CCA_LAB_BROWSER_CHANNEL}:{})});
+ try{
+  const page=await browser.newPage({viewport:{width:1440,height:1100}}),errors=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  const url=process.env.CCA_LAB_TEST_URL||'http://127.0.0.1:8101';
+  await require('./browser_auth.cjs')(page,url);
+  const post=async(p,data)=>{const r=await page.request.post(url+'/api'+p,{data});assert.ok(r.ok(),await r.text());return r.json();};
+  const poll=async fn=>{for(let i=0;i<300;i++){if(await fn())return;await new Promise(r=>setTimeout(r,100));}throw Error('Timed out');};
+  const dataset=await page.request.post(url+'/api/datasets?filename=capacity-browser.csv',{data:'doc_id,text,gold_label\n1,Alpha,A\n2,Beta,B\n3,Gamma,A\n'}).then(r=>r.json());
+  await poll(async()=>(await page.request.get(url+'/api/datasets').then(r=>r.json())).find(d=>d.id===dataset.id)?.status==='ready');
+  const book=JSON.parse(fs.readFileSync(path.join(__dirname,'../examples/task.cca.json'),'utf8'));
+  book.title='Long capacity test';book.task.instructions='Apply the category definitions to the target text. '.repeat(1000);
+  book.task.categories=[{id:'A',label:'Alpha',definition:'First category'},{id:'B',label:'Beta',definition:'Second category'}];book.examples=[];
+  const task=await post('/tasks',{codebook:book});
+  const profile=await post('/profiles',{name:'Capacity fixture','provider':'ollama','base_url':process.env.CCA_LAB_FIXTURE_URL||'http://127.0.0.1:11439'});
+  await page.goto(url+'/#prediction');await page.waitForFunction(id=>state.tasks.some(t=>t.id===id)&&page==='prediction',task.id);
+  await page.locator('#primary').click();await page.locator('[name=task_ids]').selectOption(task.id);
+  await page.locator('[name=dataset_id]').selectOption(dataset.id);await page.locator('[name=text_column]').selectOption('text');
+  await page.locator('[name=config_profile]').selectOption(profile.id);await page.waitForFunction(()=>document.querySelector('[name=config_models]')?.options.length>0);
+  await page.locator('[name=config_models]').selectOption({index:0});
+  await page.locator('summary',{hasText:'Execution and validation'}).click();
+  await page.locator('[name=config_concurrency]').fill('1');
+  await page.locator('[name=config_context_window]').fill('8192');
+  assert.match(await page.locator('#configuration-validation').innerText(),/smaller than the model context window/);
+  await page.locator('[name=config_context_window]').fill('');
+  await page.locator('[data-action=config-generate]').click();
+  await page.waitForFunction(()=>!document.querySelector('#editor-form button[type=submit]').disabled);
+  assert.match(await page.locator('#prompt-capacity-check').innerText(),/model context window is unspecified/);
+  assert.match(await page.locator('#prompt-capacity-check').innerText(),/approximate/);
+  await page.locator('#editor-form button[type=submit]').click();await page.locator('#editor').waitFor({state:'hidden'});
+  let batch;
+  await poll(async()=>{batch=(await page.request.get(url+'/api/predictions').then(r=>r.json())).find(p=>p.runs[0].snapshot.task_id===task.id);return batch?.status==='paused';});
+  await page.locator(`[data-action=prediction-detail][data-id="${batch.id}"]`).click();await page.locator('#detail-body .diagnostics-error').waitFor();
+  assert.match(await page.locator('#detail-body .diagnostics-error').innerText(),/27 tokens/);
+  assert.match(await page.locator('#detail-body .diagnostics-error').innerText(),/protective pause/);
+  assert.equal(batch.runs[0].requests,1);
+  await page.locator('[data-action=close-detail]').click();
+  await page.locator('#primary').click();await page.locator('[name=task_ids]').selectOption(task.id);
+  await page.locator('[name=dataset_id]').selectOption(dataset.id);await page.locator('[name=text_column]').selectOption('text');
+  await page.locator('[name=config_profile]').selectOption(profile.id);await page.waitForFunction(()=>document.querySelector('[name=config_models]')?.options.length>0);await page.locator('[name=config_models]').selectOption({index:0});
+  await page.locator('summary',{hasText:'Execution and validation'}).click();await page.locator('[name=config_context_window]').fill('32768');
+  await page.locator('[data-action=config-generate]').click();await page.waitForFunction(()=>!document.querySelector('#editor-form button[type=submit]').disabled);
+  await page.locator('#editor-form button[type=submit]').click();await page.locator('#editor').waitFor({state:'hidden'});
+  let fixed;
+  await poll(async()=>{fixed=(await page.request.get(url+'/api/predictions').then(r=>r.json())).find(p=>p.runs[0].snapshot.task_id===task.id&&p.id!==batch.id);return fixed?.artifact_status==='ready';});
+  const requests=await page.request.get(url+'/api/jobs/'+fixed.runs[0].id+'/requests').then(r=>r.json());
+  assert.ok(requests.every(r=>r.request_json.options.num_ctx===32768&&r.request_json.options.num_predict===8192));
+  const results=await page.request.get(url+'/api/predictions/'+fixed.id+'/download/json').then(r=>r.json());assert.equal(results.length,3);assert.ok(results.every(r=>r.status==='ok'));
+  assert.deepEqual(errors,[]);
+  console.log('PASS: live capacity validation, sampled large-prompt warnings, protective pause, and corrected-context prediction');
+ }finally{await browser.close();}
+})().catch(e=>{console.error(e);process.exit(1);});

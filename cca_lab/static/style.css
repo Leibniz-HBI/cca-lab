@@ -25,3 +25,6 @@ aside{overflow-y:auto}.step-number{display:grid;place-items:center;flex:0 0 26px
 #configurations-table input{min-width:200px}#configuration-preview{max-height:600px;overflow:auto}
 @media(max-width:600px){.experiment-builder{padding:12px}.option-help [role=tooltip]{left:auto;right:0}}
 
+:root .diagnostics-error{border-left:4px solid #b42318;background:#fff4ed;color:#7a271a}
+:root .diagnostics h3{margin-top:0}
+:root .diagnostics li{margin:.45rem 0;overflow-wrap:anywhere}

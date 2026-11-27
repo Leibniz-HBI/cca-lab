@@ -73,11 +73,14 @@ def create_prediction(spec: NewPrediction):
     return {'id':id,'job_ids':jobs}
 
 
-def info(db,prediction):
+def info(db,prediction,detail=False):
     p=dict(prediction)
     runs=[dict(r) for r in db.execute('SELECT j.*,r.task_name FROM prediction_runs r JOIN jobs j ON j.id=r.job_id WHERE r.prediction_id=? ORDER BY r.ordinal',(p['id'],))]
     for r in runs:
         r['snapshot']=json.loads(r['snapshot']);r['runtime']=runtime_metrics(r)
+        if detail:
+            from .diagnostics import job_diagnostics
+            r['diagnostics']=job_diagnostics(db,r)
     states=[r['status'] for r in runs]
     if p['artifact_status']=='failed':status='export_failed'
     elif states and all(s in TERMINAL for s in states):
@@ -89,6 +92,7 @@ def info(db,prediction):
     from .jobs import request_counts
     counts=[request_counts(r['total'],r['snapshot']) for r in runs]
     p['query_count']={k:sum(c[k] for c in counts) for k in ('planned','maximum_attempts','decisions','documents','runs')}
+    if detail:p['diagnostics']={'warnings':[{**w,'run_name':r['name'],'job_id':r['id']} for r in runs for w in r.get('diagnostics',{}).get('warnings',[])]}
     return p
 
 
@@ -100,7 +104,7 @@ def list_predictions():
 
 @router.get('/{id}')
 def detail(id: str):
-    with connect() as db:return info(db,fetch(db,'predictions',id))
+    with connect() as db:return info(db,fetch(db,'predictions',id),True)
 
 
 @router.post('/{id}/{action}')
@@ -173,7 +177,7 @@ def build_artifacts(prediction):
     staging.mkdir()
     with connect() as db:
         dataset=fetch(db,'datasets',prediction['dataset_id'])
-        manifest=info(db,prediction)
+        manifest=info(db,prediction,True)
     columns=json.loads(dataset['columns_json'])
     meta=['composite_id','composite_name','member_key','task_revision','request_ids','component_results','configuration','self_reported_confidence','alternative_interpretations','candidate_interpretations','seed','fallback_used','job_id','task_id','task_name','row_no','labels','rationale','evidence','thinking','attempt_outputs','status','error','raw','attempts','seconds','prompt_tokens','completion_tokens']
     fields=['source.'+c for c in columns]+['prediction.'+c for c in meta]

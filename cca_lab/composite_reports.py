@@ -43,9 +43,12 @@ def build(evaluation, gold_set, gold, runs):
     member_names = {m.key: m.task.name for m in task.composite.members}
     eligible = [r for r in runs if r['status'] in ('completed', 'completed_with_errors')]
     outputs = {}
+    runtime_diagnostics={}
     for run in runs:
         snapshot = json.loads(run['snapshot'])
         with connect() as db:
+            from .diagnostics import job_diagnostics
+            runtime_diagnostics[run['id']]=job_diagnostics(db,run)
             # Only committed parent rows count; in-flight or cancelled partial tuples do not.
             rows = [r[0] for r in db.execute('SELECT row_no FROM results WHERE job_id=? ORDER BY row_no', (run['id'],))]
             outputs[run['id']] = {}
@@ -86,6 +89,7 @@ def build(evaluation, gold_set, gold, runs):
             predictions = predicted[run['id']]
             fallback = len(predictions)-len(valid[run['id']])
             item = {'job_id':run['id'],'variant':run['variant_name'],'status':run['status'],'snapshot':member_snapshot(snapshot,member) if member else snapshot,
+                    'diagnostics':runtime_diagnostics[run['id']],
                     'gold_n':len(gold),'valid_n':len(valid[run['id']]),'prediction_n':len(predictions),'fallback_n':fallback,
                     'failed_n':len(outputs[run['id']])-len(valid[run['id']]),'unprocessed_n':len(gold)-len(outputs[run['id']]),
                     'coverage':len(valid[run['id']])/len(gold),'output_coverage':len(predictions)/len(gold),

@@ -4,6 +4,8 @@ A Python workbench for reproducible LLM-based content analysis using CCA Schema 
 
 ## Core features
 
+- Model context-window controls, sampled prompt-capacity warnings, and live diagnostics for context exhaustion and server failures. Protective pauses avoid futile retries while preserving accepted results and retry accounting. See [RUNTIME_DIAGNOSTICS.md](RUNTIME_DIAGNOSTICS.md).
+
 - Reusable composite tasks group named CCA codebooks and target columns. Compare isolated, contextual independent and combined prompting using the same configuration/seed builder. Per-member metrics and overall exact-match accuracy preserve task boundaries. See [COMPOSITES.md](COMPOSITES.md).
 
 - Username/password accounts, site administration, and isolated project workspaces with admin, regular-user and view-only memberships. See [ACCOUNTS_PROJECTS.md](ACCOUNTS_PROJECTS.md).

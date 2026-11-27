@@ -7,6 +7,7 @@ import httpx
 from .db import connect,dumps,uid
 from .models import Task,Query,Profile,CompositeTask,load_task
 from .experiment import prepare_item,batches,compile_request,perform
+from .diagnostics import next_output_budget,warning
 
 
 log=logging.getLogger("cca_lab.executor")
@@ -43,7 +44,6 @@ def request_once(job, snapshot, category, items, client):
     log.debug('llm_request_completed job_id=%s request_id=%s valid=%s samples=%s seconds=%s',job['id'],rid,sum(r['status']=='ok' for r in out['results'].values()),len(items),out['seconds'])
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        db.execute('UPDATE llm_requests SET status=?,output_json=?,seconds=?,prompt_tokens=?,completion_tokens=? WHERE id=?',('finished',dumps(out),out['seconds'],out['prompt_tokens'],out['completion_tokens'],rid))
         for item in items:
             result=out['results'][item['id']]
             attempts=db.execute('SELECT attempts FROM components WHERE job_id=? AND row_no=? AND category=?',(job['id'],int(item['id']),category)).fetchone()[0]
@@ -51,12 +51,26 @@ def request_once(job, snapshot, category, items, client):
             if status!='ok' and attempts>=q.retries+1:status='failed'
             result['status']=status
             if status!='ok':
-                result['retry_max_tokens']=q.max_tokens * (2 if out.get('output_limit_reached') else 1)
-                if status=='pending' and out.get('output_limit_reached'):
+                result['retry_max_tokens']=next_output_budget(q,out)
+                if status=='pending' and result['retry_max_tokens']>q.max_tokens:
                     log.info('output_budget_retry job_id=%s row=%s category=%s max_tokens=%s next_max_tokens=%s',
                              job['id'],item['id'],category,q.max_tokens,result['retry_max_tokens'])
             db.execute('UPDATE components SET status=?,result=? WHERE job_id=? AND row_no=? AND category=?',(status,dumps(result),job['id'],int(item['id']),category))
+        if out.get('pause_recommended'):
+            pending=db.execute("SELECT 1 FROM components WHERE job_id=? AND status='pending' LIMIT 1",(job['id'],)).fetchone()
+            last_row=db.execute('SELECT COALESCE(MAX(row_no),0) FROM components WHERE job_id=?',(job['id'],)).fetchone()[0]
+            if pending or last_row<job['total']:
+                reason=out.get('error') or next((r.get('error') for r in out['results'].values() if r.get('error')),'Model/server capacity issue')
+                message='Automatically paused to avoid repeated failures. '+reason+' Start a new run with corrected settings, or resume after correcting the server configuration.'
+                out['job_paused']=bool(db.execute("UPDATE jobs SET status='pausing',last_error=?,updated=? WHERE id=? AND status='running'",(message,time.time(),job['id'])).rowcount)
+                if out['job_paused']:
+                    log.warning('job_protective_pause job_id=%s request_id=%s reason=%s',job['id'],rid,out.get('error_type'))
+                    out.setdefault('warnings',[]).append(warning('protective_pause','A protective pause was triggered to avoid repeated model/server failures. Start a new run with corrected settings, or resume only after correcting the server configuration. In-flight requests may finish; retry budgets and accepted results are retained.','error'))
+        for item in out.get('warnings',[]):
+            if item.get('level')=='error':log.warning('request_diagnostic job_id=%s request_id=%s code=%s message=%s',job['id'],rid,item['code'],item['message'])
+        db.execute('UPDATE llm_requests SET status=?,output_json=?,seconds=?,prompt_tokens=?,completion_tokens=? WHERE id=?',('finished',dumps(out),out['seconds'],out['prompt_tokens'],out['completion_tokens'],rid))
         db.execute('UPDATE jobs SET prompt_tokens=prompt_tokens+?,completion_tokens=completion_tokens+?,total_seconds=total_seconds+?,updated=? WHERE id=?',(out['prompt_tokens'],out['completion_tokens'],out['seconds'],time.time(),job['id']))
+    return bool(out.get('job_paused'))
 
 
 def component_details(db,job_id,row_no):
@@ -122,7 +136,7 @@ def run_window(job, stopping, save_result):
                 db.execute('INSERT OR IGNORE INTO components(job_id,row_no,category,status,result) VALUES(?,?,?,?,?)',(job['id'],row['row_no'],category,'failed' if error else 'pending',dumps({'status':'failed','error':error}) if error else None))
         # Interrupted requests remain charged; do not reset retry budgets on resume.
         db.execute("UPDATE components SET status='failed',result=? WHERE job_id=? AND status='pending' AND attempts>=?",(dumps({'status':'failed','error':'Attempt budget exhausted after interrupted request'}),job['id'],q.retries+1))
-    groups=list(batches(items,q))
+    groups=list(batches(items,q));guard_paused=False
     with httpx.Client(trust_env=False,limits=httpx.Limits(max_connections=q.concurrency,max_keepalive_connections=q.concurrency)) as client, ThreadPoolExecutor(max_workers=q.concurrency) as pool:
         while not stopping.is_set():
             work=[]
@@ -138,12 +152,19 @@ def run_window(job, stopping, save_result):
             for start in range(0,len(work),q.concurrency):
                 if stopping.is_set():break
                 futures=[pool.submit(request_once,job,snapshot,category,group,client) for category,group in work[start:start+q.concurrency]]
-                for future in futures:future.result()
+                for future in futures:
+                    guard_paused |= bool(future.result())
                 persist_ready(job,snapshot,rows,categories,save_result)
     persist_ready(job,snapshot,rows,categories,save_result)
     with connect() as db:
         remaining=db.execute("SELECT COUNT(*) FROM components WHERE job_id=? AND row_no>? AND row_no<=? AND status='pending'",(job['id'],job['cursor'],rows[-1]['row_no'])).fetchone()[0]
-        if not remaining:db.execute('UPDATE jobs SET cursor=? WHERE id=?',(rows[-1]['row_no'],job['id']))
+        if not remaining:
+            db.execute('UPDATE jobs SET cursor=? WHERE id=?',(rows[-1]['row_no'],job['id']))
+            if guard_paused and rows[-1]['row_no']>=job['total']:
+                # A protective pause may have been requested while other calls were
+                # in flight. If every item is now terminal, finish instead of leaving
+                # an already completed run waiting for manual resume.
+                db.execute("UPDATE jobs SET status=CASE WHEN failed>0 THEN 'completed_with_errors' ELSE 'completed' END,finished_at=?,updated=? WHERE id=? AND status='pausing' AND done>=total",(time.time(),time.time(),job['id']))
 
 
 def persist_ready(job,snapshot,rows,categories,save_result):

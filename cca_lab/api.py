@@ -194,9 +194,11 @@ def preview_request(spec: PreviewRequest):
         category=spec.category
     profile = Profile(name="Preview", provider=spec.provider)
     from .experiment import compile_request
+    from .diagnostics import prompt_diagnostics
     try:path,body,_=compile_request(task,spec.query,profile,samples,category)
     except ValueError as exc:raise HTTPException(422,str(exc)) from exc
     return {"prompt_protocol": 'composite-v1' if isinstance(task,CompositeTask) else 'experiment-v3', "path": path, "request": body,
+            "diagnostics": prompt_diagnostics(body,spec.query,profile.provider),
             "note": "Illustrative request using the selected preview settings; no model is called."}
 
 
@@ -309,6 +311,8 @@ def job_row(row, detail=False):
         with connect() as db:
             from .error_stats import error_statistics
             result["error_statistics"]=error_statistics(db,result["id"])
+            from .diagnostics import job_diagnostics
+            result['diagnostics']=job_diagnostics(db,dict(row))
             result["component_progress"]={r[0]:r[1] for r in db.execute("SELECT status,COUNT(*) FROM components WHERE job_id=? GROUP BY status",(result["id"],))}
     if detail:
         result["snapshot"] = snapshot
@@ -525,7 +529,7 @@ class ExperimentPreview(BaseModel):
 
 
 @app.post('/api/experiments/preview')
-def experiment_preview(spec: ExperimentPreview):
+def experiment_preview(spec: ExperimentPreview, preflight: bool=False):
     from .experiment import prepare_item,compile_request,batches
     from .jobs import validate_job_mapping
     with connect() as db:
@@ -549,9 +553,41 @@ def experiment_preview(spec: ExperimentPreview):
             if isinstance(preview_task,CompositeTask) and spec.query.task_execution=='independent' and not category:
                 from .composite import decision_keys
                 category=decision_keys(preview_task,spec.query)[0]
-            path,body,_=compile_request(preview_task,spec.query,Profile.model_validate_json(profile['spec']),items,category)
+            connection=Profile.model_validate_json(profile['spec'])
+            path,body,_=compile_request(preview_task,spec.query,connection,items,category)
         except ValueError as exc:raise HTTPException(422,str(exc)) from exc
-    return {'prompt_protocol':snapshot['prompt_protocol'],'path':path,'request':body,'note':'Exact request structure using selected dataset rows. No LLM request is sent.'}
+    from .diagnostics import prompt_diagnostics
+    diagnostic=prompt_diagnostics(body,spec.query,connection.provider)
+    checked=1
+    if preflight:
+        if isinstance(preview_task,CompositeTask):
+            from .composite import decision_keys
+            decisions=decision_keys(preview_task,spec.query)
+        else:decisions=[c.id for c in preview_task.categories] if spec.query.strategy=='binary' else ['']
+        maximum=100
+        warnings={w['code']:w for w in diagnostic['warnings']}
+        for decision in decisions[:maximum]:
+            if decision==category:continue
+            _,other,_=compile_request(preview_task,spec.query,connection,items,decision)
+            inspected=prompt_diagnostics(other,spec.query,connection.provider)
+            larger=inspected['prompt']['estimated_input_tokens']>diagnostic['prompt']['estimated_input_tokens']
+            if larger:
+                diagnostic['prompt']=inspected['prompt']
+            for item in inspected['warnings']:
+                if larger or item['code'] not in warnings:warnings[item['code']]=item
+        checked=min(maximum,len(decisions))
+        if len(decisions)>maximum:
+            from .diagnostics import warning
+            warnings['preflight_sample_limit']=warning('preflight_sample_limit',f'Checked the first {maximum} of {len(decisions)} member/category request types. Other request types may need more context.')
+        diagnostic['warnings']=list(warnings.values())
+    diagnostic.update(checked_request_types=checked,sample_rows=len(items))
+    return {'prompt_protocol':snapshot['prompt_protocol'],'path':path,**({} if preflight else {'request':body}),
+            'diagnostics':diagnostic,'note':'Compiled sampled dataset rows without calling a model. Token estimates are approximate; longer records and server-specific tokenization may differ.'}
+
+
+@app.post('/api/experiments/preflight')
+def experiment_preflight(spec: ExperimentPreview):
+    return experiment_preview(spec,preflight=True)
 
 
 @app.get('/api/jobs/{id}/requests.jsonl')

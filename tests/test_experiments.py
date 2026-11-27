@@ -195,7 +195,9 @@ def test_http_failures_redacted_and_classified(code,status):
     path,body,t=compile_request(Task(**BOOK),q,profile,items)
     with httpx.Client(transport=httpx.MockTransport(lambda _:httpx.Response(code,text='Sensitive server response'))) as client:
         result=perform(profile,q,t,items,path,body,client)
-    assert result['error']==f'HTTP {code}' and result['results']['1']['status']==status
+    assert result['error'].startswith(f'HTTP {code}') and result['results']['1']['status']==status
+    assert 'Sensitive server response' not in result['error']
+    if code==401:assert 'connection credentials' in result['error']
 
 
 @pytest.mark.parametrize('provider,field',[('ollama','thinking'),('openai','reasoning'),('openai','reasoning_content'),('openai','thinking')])

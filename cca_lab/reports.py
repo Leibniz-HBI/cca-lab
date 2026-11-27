@@ -26,7 +26,7 @@ def metric_rows(report,scope,classes=False,individual=False):
     rows=source['runs'] if individual else source['groups']
     for run in rows:
         query=run['snapshot']['query']
-        base={'variant':run['variant'],'member_key':report.get('selected_member'),'task_execution':query.get('task_execution','independent'),'model':query['model'],'temperature':query['temperature'],'strategy':query.get('strategy','joint'),'batch_size':query.get('batch_size',1),'use_context':query.get('use_context',False),'rationale':query.get('rationale'),'evidence':query.get('evidence'),'alternatives':query.get('alternatives'),'confidence_enabled':query.get('confidence'),'thinking':query.get('thinking'),
+        base={'variant':run['variant'],'member_key':report.get('selected_member'),'task_execution':query.get('task_execution','independent'),'context_window':query.get('context_window'),'model':query['model'],'temperature':query['temperature'],'strategy':query.get('strategy','joint'),'batch_size':query.get('batch_size',1),'use_context':query.get('use_context',False),'rationale':query.get('rationale'),'evidence':query.get('evidence'),'alternatives':query.get('alternatives'),'confidence_enabled':query.get('confidence'),'thinking':query.get('thinking'),
               'seeds':json.dumps(run.get('seeds',[query.get('seed')])),'scope':scope,
               'runs':run.get('repeat_n',1),'expected_runs':run.get('expected_runs',1),'excluded_runs':run.get('excluded_runs',0)}
         def add(values,sd,counts):
@@ -183,6 +183,8 @@ def html_report(report,scope):
     sorting_script=(assets/'tables.js').read_text()
     sorting_style=(assets/'tables.css').read_text()
     title=html.escape(report['name'])
+    warnings=''.join('<li><strong>'+html.escape(run['variant'])+':</strong> '+html.escape(item['message'])+'</li>' for run in report['scopes'][scope]['runs'] for item in run.get('diagnostics',{}).get('warnings',[]))
+    warning_section='<section><h2>Run warnings</h2><ul>'+warnings+'</ul></section>' if warnings else ''
     images=''
     for kind,metric in (('overview','f1_macro'),('overview','active_seconds'),('classes','f1')):
         svg=base64.b64encode(render_chart(report,scope,kind,metric)).decode('ascii')
@@ -195,7 +197,7 @@ def html_report(report,scope):
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{title}</title>
 <style>body{{font:16px/1.6 system-ui;color:#172438;max-width:1400px;margin:40px auto;padding:0 25px}}h1,h2{{line-height:1.3}}h1{{color:#007f87}}.table{{overflow:auto;margin:25px 0}}table{{border-collapse:collapse;font-size:13px}}th,td{{padding:8px 12px;border:1px solid #dce3ec;text-align:left;white-space:nowrap}}th{{background:#edf4f7}}img{{max-width:100%;height:auto}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef3f7;padding:20px}}@media print{{body{{margin:0}}.table{{overflow:visible}}table{{font-size:9px}}th,td{{padding:3px}}}}</style><style>{sorting_style}</style></head><body>
 <h1>{title}</h1><p>CCA-Lab {__version__} · Evaluation report · {html.escape(scope)} · Gold documents: {report['gold']['total']} · Common assigned documents: {report['common_n']}</p>
-<p>{html.escape(report['policies'][scope])}</p><h2>Model comparison</h2>{html_table(metric_rows(report,scope))}{images}<h2>Results by class</h2>{html_table(metric_rows(report,scope,True))}
+<p>{html.escape(report['policies'][scope])}</p>{warning_section}<h2>Model comparison</h2>{html_table(metric_rows(report,scope))}{images}<h2>Results by class</h2>{html_table(metric_rows(report,scope,True))}
 <h2>Confidence metrics</h2>{html_table(confidence_rows(report,scope))}<h2>Scoring conventions</h2>{notes}<h2>Configuration and reproducibility</h2><pre>{html.escape(json.dumps({k:v for k,v in report.items() if k!='scopes'},ensure_ascii=False,indent=2))}</pre>
 {''.join('<h3>'+html.escape(r['variant'])+'</h3><pre>'+html.escape(json.dumps(r['snapshot'],ensure_ascii=False,indent=2))+'</pre>' for r in report['scopes'][scope]['runs'])}
 <script>{sorting_script}</script></body></html>'''

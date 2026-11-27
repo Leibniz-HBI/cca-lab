@@ -131,8 +131,11 @@ def build_report(evaluation_id):
     for run in runs:
         with connect() as db:
             predictions = {r['row_no']:json.loads(r['labels']) for r in db.execute("SELECT row_no,labels FROM results WHERE job_id=? AND status IN ('ok','fallback') ORDER BY row_no",(run['id'],))}
+            from .diagnostics import job_diagnostics
+            diagnostics=job_diagnostics(db,run)
         exact_all = sum(set(prediction)==set(gold[row]) for row,prediction in predictions.items())
         item = {'job_id':run['id'],'variant':run['variant_name'],'status':run['status'],'snapshot':json.loads(run['snapshot']),
+                'diagnostics':diagnostics,
                 'gold_n':len(gold),'valid_n':len(predictions)-run['fallback_count'],'prediction_n':len(predictions),'fallback_n':run['fallback_count'],'failed_n':run['failed'],'unprocessed_n':len(gold)-run['done'],
                 'coverage':(len(predictions)-run['fallback_count'])/len(gold),'output_coverage':len(predictions)/len(gold),'accuracy_all':exact_all/len(gold),
                 'runtime':runtime_metrics(run),'requests':run['requests'],'prompt_tokens':run['prompt_tokens'],'completion_tokens':run['completion_tokens']}

@@ -63,6 +63,7 @@
   const info=await page.request.get(url+'/api/evaluations/'+evaluation.id).then(r=>r.json());
   await page.locator(`[data-action=workflow-reuse][data-id="${info.runs.at(-1).id}"]`).click();
   await page.locator('[name=member_text_primary]').selectOption('first_text');await page.locator('[name=member_text_secondary]').selectOption('second_text');
+  await page.waitForFunction(()=>!document.querySelector('#editor-form button[type=submit]').disabled);
   assert.equal(await page.locator('#editor-form button[type=submit]').isDisabled(),false);
   await page.locator('#editor-form button[type=submit]').click();await page.locator('#editor').waitFor({state:'hidden'});
   const prediction=(await page.request.get(url+'/api/predictions').then(r=>r.json())).find(p=>p.runs[0].snapshot.task_id===saved.id);

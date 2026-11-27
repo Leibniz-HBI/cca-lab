@@ -124,6 +124,7 @@ class Query(StrictModel):
     temperature: float = Field(default=0, ge=0, le=2)
     top_p: float = Field(default=1, gt=0, le=1)
     max_tokens: int = Field(default=8192, ge=16, le=32768)
+    context_window: int | None = Field(default=None, ge=128, le=2097152)
     seed: int | None = Field(default=9721, ge=-(2**63), le=2**63-1)
     structured_output: Literal["json_schema", "json_object", "none"] = "json_schema"
     extra_body: dict = Field(default_factory=dict)
@@ -143,9 +144,19 @@ class Query(StrictModel):
     max_context_chars: int = Field(default=30000, ge=1, le=1000000)
     max_batch_chars: int = Field(default=200000, ge=100, le=2000000)
 
+    @model_validator(mode="after")
+    def token_capacity(self):
+        if self.context_window is not None and self.max_tokens >= self.context_window:
+            raise ValueError('Maximum output tokens must be smaller than the model context window. Leave capacity for codebooks, examples and input, or increase the context window.')
+        return self
+
     @field_validator("extra_body")
     @classmethod
     def extra(cls, value):
+        if {'num_ctx', 'num_predict', 'context_window'}.intersection(value):
+            raise ValueError('Use Model context window and Maximum output tokens instead of top-level num_ctx or num_predict; Ollama requires these inside its controlled options.')
+        if 'options' in value:
+            raise ValueError('Do not override options. Use Model context window for Ollama num_ctx and Maximum output tokens for num_predict; these settings are recorded in the experiment configuration.')
         reserved = {"messages", "model", "stream", "response_format", "format", "options", "temperature", "top_p", "max_tokens", "seed"}
         if reserved.intersection(value):
             raise ValueError("extra_body must not override controlled query fields")
